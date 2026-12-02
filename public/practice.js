@@ -6,6 +6,7 @@ import { tokenParam } from './js/kiteinst.js';
 // 🎮 Practice — chart replay game on real Kite candles.
 // Paper trades live in their own record (state.practice) and never touch the journal.
 import { attachDrawings, drawToolbar } from './drawing.js';
+import { excursion, afterExit } from './exitlab.js';
 import { createChart, CandlestickSeries, HistogramSeries, LineSeries, LineStyle, CrosshairMode, createSeriesMarkers } from './vendor/lightweight-charts.mjs';
 
 // ---------------------------------------------------------------------------
@@ -146,8 +147,8 @@ const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v
 const toTime = (ms, iv) => (iv === 'day' ? new Date(ms + 19800000).toISOString().slice(0, 10) : Math.floor(ms / 1000) + 19800);
 const fmtBar = (ms, iv) => new Date(ms).toLocaleString('en-IN', iv === 'day' ? { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' } : { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 
-/** Tabs shared by the two Practice pages: chart replay (#/practice) and live paper trading (#/paper). */
-export const practiceTabs = (on) => `<nav class="ptabs" aria-label="Practice modes"><a href="#/practice" class="${on === 'replay' ? 'on' : ''}">🎮 Chart replay</a><a href="#/paper" class="${on === 'paper' ? 'on' : ''}">📝 Live paper trading</a></nav>`;
+/** Tabs shared by the Practice pages: chart replay (#/practice), Exit Lab (#/exitlab) and live paper trading (#/paper). */
+export const practiceTabs = (on) => `<nav class="ptabs" aria-label="Practice modes"><a href="#/practice" class="${on === 'replay' ? 'on' : ''}">🎮 Chart replay</a><a href="#/exitlab" class="${on === 'exitlab' ? 'on' : ''}">🧪 Exit Lab</a><a href="#/paper" class="${on === 'paper' ? 'on' : ''}">📝 Live paper trading</a></nav>`;
 
 export function pagePractice() {
   const st = ctx.state();
@@ -655,7 +656,7 @@ function openReview(s, data) {
     <div class="modal-b"><div class="kpis" style="margin-bottom:12px;grid-template-columns:repeat(4,1fr)">
       ${[['Trades', res.length], ['P&L', `<span class="${cls(pnl)}">${money(pnl)}</span>`], ['Total R', `<span class="${cls(tr)}">${rfmt(tr)}</span>`], ['Practice XP', `<span class="gold">${xp > 0 ? '+' : ''}${xp}</span>`]].map(([k, v]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('')}</div>
       <div data-chart-wrap><div class="row" style="margin-bottom:6px">${drawToolbar()}<span class="faint" style="font-size:12px">Shift+click to measure</span></div><div id="pa-review-chart" style="height:440px;position:relative"></div></div>
-      ${res.length ? `<div class="table-wrap" style="margin-top:12px"><table class="tbl"><tbody>${res.map((x) => `<tr><td><span class="side ${x.t.side}">${x.t.side}</span></td><td class="num">${nf0.format(x.t.qty)} @ ${nf2.format(x.t.entryPrice)} → ${nf2.format(x.t.exitPrice)}</td><td class="num muted">${heldOf(x.t) ? `held ${heldLabel(heldOf(x.t).days)}${heldOf(x.t).bars != null && s.interval === 'day' ? ` · ${heldOf(x.t).bars} trading days` : ''}` : ''}</td><td class="faint">${ctx.esc(x.t.exitReason)}</td><td class="r num ${cls(x.pnl)}">${money(x.pnl)}</td><td class="r num ${cls(x.r)}">${rfmt(x.r)}</td><td class="faint" style="white-space:normal;font-size:12px">${x.items.map((i) => `${i.xp > 0 ? '+' : ''}${i.xp} ${ctx.esc(i.label)}`).join(' · ')}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty-sm">No trades taken — sometimes the best trade is none.</div>'}
+      ${res.length ? `<div class="table-wrap" style="margin-top:12px"><table class="tbl"><tbody>${res.map((x) => `<tr><td><span class="side ${x.t.side}">${x.t.side}</span></td><td class="num">${nf0.format(x.t.qty)} @ ${nf2.format(x.t.entryPrice)} → ${nf2.format(x.t.exitPrice)}</td><td class="num muted">${heldOf(x.t) ? `held ${heldLabel(heldOf(x.t).days)}${heldOf(x.t).bars != null && s.interval === 'day' ? ` · ${heldOf(x.t).bars} trading days` : ''}` : ''}</td><td class="faint">${ctx.esc(x.t.exitReason)}</td><td class="r num ${cls(x.pnl)}">${money(x.pnl)}</td><td class="r num ${cls(x.r)}">${rfmt(x.r)}</td><td class="faint" style="white-space:normal;font-size:12px">${x.items.map((i) => `${i.xp > 0 ? '+' : ''}${i.xp} ${ctx.esc(i.label)}`).join(' · ')}${afterLine(x.t, data.candles, s.interval)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty-sm">No trades taken — sometimes the best trade is none.</div>'}
     </div></div>`, { dismissable: true });
   // Full chart including what happened after you stopped.
   const C = { text: css('--muted'), border: css('--border'), green: css('--green'), red: css('--red'), accent: css('--accent'), gold: css('--gold') };
@@ -685,6 +686,17 @@ function openReview(s, data) {
   drawReview();
   const onStyle = () => { if (!document.body.contains(host)) return window.removeEventListener('tq:chartstyle', onStyle); drawReview(); };
   window.addEventListener('tq:chartstyle', onStyle);
+}
+
+/** One line under each reviewed trade: best open profit, and where the stock went after you got out. */
+function afterLine(t, cs, iv) {
+  const ex = excursion(t, cs); const a = afterExit(t, cs, [21, 42, 63]);
+  if (!ex && !a) return '';
+  const u = iv === 'day' ? 'd' : ' bars';
+  const bits = [];
+  if (ex) bits.push(`best open ${rfmt(ex.best)}${ex.capture != null ? ` (kept ${Math.round(ex.capture * 100)}%)` : ''}`);
+  if (a) { const at = [21, 42, 63].filter((h) => a.at[h] != null).map((h) => `+${h}${u}: <span class="${cls(a.at[h])}">${rfmt(a.at[h])}</span>`); if (at.length) bits.push(`after exit ${at.join(' · ')}`); }
+  return bits.length ? `<div style="margin-top:3px">🧪 ${bits.join(' · ')}</div>` : '';
 }
 
 // EMA 20 / 50 / 200 on or off in Practice.

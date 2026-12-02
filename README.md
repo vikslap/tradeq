@@ -52,7 +52,7 @@ Without Kite, everything works in manual mode.
 - **Close-trade review.** Records exit reason, whether you followed the plan, emotion, lesson and an execution grade. It previews P&L, R and exit XP.
 - **Stop tracking.** Trailing a stop is free. Widening one is recorded and penalised. A "typo fix" checkbox lets you correct the original stop without a penalty.
 - **Dashboard.** Level, XP, discipline score, clean-trade streak, daily quests, KPIs, open positions, equity curve and XP feed.
-- **Menu.** Grouped into Trade (Dashboard, Journal, Weekly review, Position size), Analyse (Insights, Capital, Market), Practice (chart replay and live paper trading, as two tabs) and Progress (Achievements, Settings).
+- **Menu.** Grouped into Trade (Dashboard, Journal, Weekly review, Position size), Analyse (Insights, Capital, Market), Practice (chart replay, Exit Lab and live paper trading, as three tabs) and Progress (Achievements, Settings).
 - **Capital.** A fixed trading base, quarterly profit sweeps to long-term investing, a kill switch, an STCG estimate, and the index-fund comparisons. See [Capital](#-capital-trading-base-sweeps-and-kill-switch).
 - **Insights.** Clean vs rule-breaking trades, the P&L cost of each mistake, R distribution, and P&L by setup, emotion, weekday, exit reason, segment and side. Also a daily P&L heatmap.
 - **Weekly review.** The week's stats, a reflection form and a history of past reviews (+40 XP each).
@@ -92,6 +92,16 @@ A separate section for paper trading on **real historical Kite candles**. Nothin
 - **Review**: when the session ends you see the full chart, including what happened after you stopped, plus every paper trade with its R and XP. You can resume unfinished sessions any time.
 
 Kite's historical data covers stocks and indices (daily for many years, intraday for recent years) and current futures. Expired option contracts aren't available. Past candles are cached on your PC.
+
+## 🧪 Exit Lab: same entries, different exits
+
+A tab in Practice that re-runs every finished practice trade under other exit rules, and shows what each stock did after you got out. It needs no extra logging: each practice trade already stores its entry bar, entry price and initial stop. Everything is in R against the initial stop, so trades you sized down count the same as full-size ones.
+
+- **Exit rules compared** on the same entries: your actual exits; your exits plus a no-progress time stop (out if not +1R by day *p*); your exits capped at *n* days; exit on a close below the 20 or 50 EMA; book half at +2R, move the stop to breakeven and trail the rest; fixed +2R and +3R targets. For each: total R, average R, win rate, average days held, **R per month held** (how fast the rule makes money), worst losing run and maximum drawdown. *n* and *p* are adjustable (default 21 and 15 trading days).
+- **Trade by trade**: your R, the best open profit while you held, how much of it you kept, and the move 1, 2 and 3 time limits after your exit (21/42/63 trading days by default), plus the best run after exit. Trades that kept running 3R+ are tagged *left a lot*; exits followed by a fall are tagged *good exit*. Trades closed because the replay window ran out are tagged *data end*.
+- The session **Review** shows the same best-open-profit and after-exit line under each trade.
+- Candles are reloaded with about 150 extra days after the replay window, so there is data to see what happened after late exits. Uses the same filling rules as the replay (gaps fill at the open, stop assumed first if a bar hits both).
+- With fewer than 50 trades the sample is marked *Small*: pick a rule, then test it on your next trades before switching.
 
 ## Linked positions (pairs, spreads, hedges)
 
@@ -174,6 +184,7 @@ public/
   tradechart.js      interactive charts (Lightweight Charts)
   drawing.js         trendline / level / ruler tools
   practice.js        🎮 chart replay game
+  exitlab.js         🧪 Exit Lab — replays practice trades under other exit rules
   js/                the UI, one module per area:
     main.js          routing, render, actions, boot
     state.js         app state, API, Kite status, helpers on state
