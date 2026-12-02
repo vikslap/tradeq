@@ -37,7 +37,8 @@ export function excursion(t, cs) {
     worst = Math.min(worst, ((d > 0 ? l : h) - t.entryPrice) * d / rps);
   }
   const actual = rAt(t, t.exitPrice);
-  return { best, worst, actual, capture: best > 0.25 ? actual / best : null };
+  // Capture only means something when you didn't lose: blank for losing trades.
+  return { best, worst, actual, capture: best > 0.25 && actual >= 0 ? actual / best : null };
 }
 
 /**
@@ -256,7 +257,7 @@ function render(ivs) {
 
   <div class="kpis" style="margin-bottom:16px">
     ${[['Trades tested', rows.length, skipped ? `${skipped} skipped (no stop or no data)` : `${IV_LABEL[o.iv]} replays`],
-      ['Kept of best open profit', pct(median(caps)), 'median capture'],
+      ['Kept of best open profit', pct(median(caps)), 'median, winning & breakeven trades'],
       [`${H[2]} ${u} after exit`, `<span class="${cls(median(afterLong))}">${rfmt(median(afterLong))}</span>`, 'median move after you got out'],
       ['Ran +2R or more after exit', `${leftBig}/${rows.filter((x) => x.after?.run != null).length}`, `within ${H[2]} ${u}`],
       ['Ended by data running out', dataEnd, 'replay window ended, not your exit'],
