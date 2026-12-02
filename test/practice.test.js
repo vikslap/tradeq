@@ -181,3 +181,11 @@ test('store keeps units, partial sales, average cost and scale-out orders', () =
   assert.deepEqual(out.position.scaleOut, { price: 125, qty: 40 });
   store.deletePracticeSession(s.id);
 });
+
+test('older daily sessions keep their 300-day replay; new ones use what they saved', async () => {
+  const { fwdOf } = await import('../public/practice.js');
+  assert.equal(fwdOf({ interval: 'day', createdAt: '2026-11-20T10:00:00Z' }), 300);
+  assert.equal(fwdOf({ interval: 'day', createdAt: '2026-12-03T10:00:00Z' }), null);
+  assert.equal(fwdOf({ interval: 'day', createdAt: '2026-11-20T10:00:00Z', fwd: 550 }), 550);
+  assert.equal(fwdOf({ interval: '15minute', createdAt: '2026-11-20T10:00:00Z' }), null);
+});

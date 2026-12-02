@@ -1,5 +1,5 @@
 import { tokenParam } from './js/kiteinst.js';
-import { practiceTabs, tradeResult } from './practice.js';
+import { practiceTabs, tradeResult, fwdOf } from './practice.js';
 // 🧪 Exit Lab — same practice entries, different exits.
 // Every practice trade keeps its entry bar, entry price and initial stop, so we can replay
 // it under other exit rules and see what the stock did after you got out. Everything is
@@ -17,7 +17,19 @@ export function riskPerShare(t) {
 }
 const rAt = (t, price) => ((price - t.entryPrice) * dirOf(t.side)) / riskPerShare(t);
 // Your real result, including adds and partial sales (R against the original entry's risk).
-const actualR = (t) => (t.exits?.length ? tradeResult(t).r : rAt(t, t.exitPrice));
+export const actualR = (t) => (t.exits?.length ? tradeResult(t).r : rAt(t, t.exitPrice));
+/**
+ * Your exits applied to the first buy only: each sale's price, weighted by the share of the
+ * position it sold. The other rules replay the first buy only, so this is the fair yardstick —
+ * adds would otherwise give "your exits" a head start. Same as actualR when there were no adds.
+ */
+export function unitR(t) {
+  const rps = riskPerShare(t); if (rps == null) return null;
+  if (!t.exits?.length) return t.exitPrice != null ? rAt(t, t.exitPrice) : null;
+  const sold = t.exits.reduce((a, e) => a + e.qty, 0); if (!sold) return null;
+  return t.exits.reduce((a, e) => a + (e.qty / sold) * rAt(t, e.price), 0);
+}
+const hasAdds = (t) => (t.units?.length || 1) > 1;
 // Where you finally got out: the last sale for scaled trades.
 const lastExit = (t) => t.exits?.at(-1)?.price ?? t.exitPrice;
 
@@ -40,9 +52,10 @@ export function excursion(t, cs) {
     best = Math.max(best, ((d > 0 ? h : l) - t.entryPrice) * d / rps);
     worst = Math.min(worst, ((d > 0 ? l : h) - t.entryPrice) * d / rps);
   }
-  const actual = actualR(t);
+  // Best open profit is per share of the first buy, so compare it with your exits on that buy.
+  const actual = unitR(t); const real = actualR(t);
   // Capture only means something when you didn't lose: blank for losing trades.
-  return { best, worst, actual, capture: best > 0.25 && actual >= 0 ? actual / best : null };
+  return { best, worst, actual, real, capture: best > 0.25 && actual >= 0 ? Math.min(1, actual / best) : null };
 }
 
 /**
@@ -72,7 +85,7 @@ export function afterExit(t, cs, horizons = [21, 42, 63]) {
 export function exitRules({ n = 21, p = 15, iv = 'day' } = {}) {
   const b = iv === 'day' ? 'day' : 'bar';
   return [
-    { id: 'actual', label: 'Your actual exits', note: 'What you really did' },
+    { id: 'actual', label: 'Your actual exits', note: 'What you really did, on the first buy (adds left out so every rule starts equal)' },
     { id: 'noprog', label: `Your exits + time stop (out if not +1R by ${b} ${p})`, note: 'Frees capital from trades that go nowhere', p },
     { id: 'cap', label: `Your exits, but out by ${b} ${n} at the latest`, note: 'Answers "what if I always exit after a month?"', n },
     { id: 'ema20', label: 'Initial stop, then exit on a close below the 20 EMA', note: 'Faster trail', ema: 20 },
@@ -94,7 +107,7 @@ export function simulate(t, cs, rule, emaCache = {}) {
   const d = dirOf(t.side); const e = t.entryBar; const E = t.entryPrice;
   const R = (px) => ((px - E) * d) / rps;
   const out = (r, i, reason, open = false) => ({ r, bars: Math.max(1, i - e), exitBar: i, reason, open });
-  const actual = () => (t.exitBar != null && t.exitPrice != null ? out(actualR(t), t.exitBar, t.exitReason || 'Exit') : null);
+  const actual = () => (t.exitBar != null && t.exitPrice != null ? out(unitR(t), t.exitBar, t.exitReason || 'Exit') : null);
   const last = cs.length - 1;
 
   if (rule.id === 'actual') return actual();
@@ -108,7 +121,11 @@ export function simulate(t, cs, rule, emaCache = {}) {
       for (let i = e; i <= lim; i++) bestClose = Math.max(bestClose, R(cs[i][4]));
       if (bestClose >= 1) return a; // it made progress — keep your own exit
     }
-    return out(R(cs[lim][4]), lim, rule.id === 'cap' ? 'Time limit' : 'No progress');
+    // Part sales you made before the limit stand; the rest goes at the limit bar's close.
+    const sold = (t.exits || []).reduce((s, x) => s + x.qty, 0);
+    let banked = 0; let left = 1;
+    if (sold) for (const x of t.exits) if (x.bar != null && x.bar <= lim) { const f = x.qty / sold; banked += f * R(x.price); left -= f; }
+    return out(banked + Math.max(0, left) * R(cs[lim][4]), lim, rule.id === 'cap' ? 'Time limit' : 'No progress');
   }
 
   const ema = rule.ema ? (emaCache[rule.ema] ||= emaValues(cs, rule.ema)) : null;
@@ -162,7 +179,7 @@ export function ruleStats(results, barsPerMonth = 21) {
 let ctx;
 export function initExitLab(c) { ctx = c; }
 
-const CANDLES = new Map(); // session id → extended candles (kept for this browser session)
+const CANDLES = new Map(); // session id → extended candles (null = load failed, retried next visit)
 let loading = null;
 const nf0 = new Intl.NumberFormat('en-IN', { maximumFractionDigits: 0 });
 const rfmt = (v, dp = 2) => (v == null || !Number.isFinite(v) ? '—' : `${v > 0 ? '+' : ''}${v.toFixed(dp)}R`);
@@ -197,7 +214,7 @@ export async function mountExitLab() {
   const k = ctx.kite();
   if (!k.connected && !k.mock) { root.innerHTML = '<div class="card empty"><div class="big">🔌</div><h2>Kite needed</h2><p>Exit Lab reloads the candles for each practice trade. Connect Kite in <a href="#/settings">Settings</a>.</p></div>'; return; }
   const sessions = labSessions(o.iv);
-  const need = sessions.filter((s) => !CANDLES.has(s.id));
+  const need = sessions.filter((s) => CANDLES.get(s.id) == null);
   if (need.length) {
     if (!loading) loading = loadAll(need).finally(() => { loading = null; });
     root.innerHTML = `<div class="card"><div class="chart-loading" style="height:200px" id="el-prog">Loading candles for ${need.length} sessions…</div></div>`;
@@ -207,14 +224,19 @@ export async function mountExitLab() {
   render(ivs);
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function loadAll(list) {
   let done = 0;
   for (const s of list) {
-    try {
-      const qs = new URLSearchParams({ exchange: s.exchange, symbol: s.symbol, interval: s.interval, start: s.start, extend: '1' });
-      const data = await ctx.api(`/api/practice/candles?${qs}${await tokenParam(s.exchange, s.symbol)}`);
-      CANDLES.set(s.id, data.candles || []);
-    } catch { CANDLES.set(s.id, null); }
+    const qs = new URLSearchParams({ exchange: s.exchange, symbol: s.symbol, interval: s.interval, start: s.start, extend: '1' });
+    if (fwdOf(s)) qs.set('fwd', fwdOf(s));
+    // Kite allows ~3 history calls a second: on an error (usually 429), wait and try again.
+    for (let n = 0; n < 3; n++) {
+      try {
+        const data = await ctx.api(`/api/practice/candles?${qs}${await tokenParam(s.exchange, s.symbol)}`);
+        CANDLES.set(s.id, data.candles || []); break;
+      } catch { CANDLES.set(s.id, null); if (n < 2) await sleep(1500 * 2 ** n); }
+    }
     done++;
     const p = document.getElementById('el-prog'); if (p) p.textContent = `Loading candles… ${done}/${list.length}`;
   }
@@ -223,23 +245,24 @@ async function loadAll(list) {
 /** Every trade with its candles, simulated under each rule. */
 export function analyse(sessions, candlesOf, o) {
   const rules = exitRules(o);
-  const rows = []; let skipped = 0;
+  const rows = []; let skipped = 0; let noData = 0;
   for (const s of sessions) {
     const cs = candlesOf(s); const cache = {};
     for (const t of s.trades || []) {
-      if (!cs || riskPerShare(t) == null || t.entryBar == null || !cs[t.entryBar]) { skipped++; continue; }
+      if (riskPerShare(t) == null || t.entryBar == null) { skipped++; continue; }
+      if (!cs || !cs[t.entryBar]) { noData++; continue; }
       rows.push({ s, t, ex: excursion(t, cs), after: afterExit(t, cs, [o.n, o.n * 2, o.n * 3]), sims: Object.fromEntries(rules.map((r) => [r.id, simulate(t, cs, r, cache)])) });
     }
   }
   const stats = rules.map((r) => ({ rule: r, st: ruleStats(rows.map((x) => x.sims[r.id])) }));
-  return { rules, rows, stats, skipped };
+  return { rules, rows, stats, skipped, noData };
 }
 
 function render(ivs) {
   const root = document.getElementById('el-root'); if (!root) return;
   const o = opts();
   if (!ivs.includes(o.iv)) o.iv = ivs[0];
-  const { rows, stats, skipped } = analyse(labSessions(o.iv), (s) => CANDLES.get(s.id), o);
+  const { rows, stats, skipped, noData } = analyse(labSessions(o.iv), (s) => CANDLES.get(s.id), o);
   const u = unit(o.iv);
   const valid = stats.filter((x) => x.st);
   const bestPM = Math.max(...valid.map((x) => x.st.perMonth ?? -Infinity));
@@ -261,7 +284,7 @@ function render(ivs) {
   ${mock ? '<div class="card" style="margin-bottom:16px"><b class="gold">Demo candles</b> — these are random, so the numbers below are meaningless until you connect Kite.</div>' : ''}
 
   <div class="kpis" style="margin-bottom:16px">
-    ${[['Trades tested', rows.length, skipped ? `${skipped} skipped (no stop or no data)` : `${IV_LABEL[o.iv]} replays`],
+    ${[['Trades tested', rows.length, [skipped ? `${skipped} skipped (no stop)` : '', noData ? `<span class="neg">${noData} couldn't load</span> <button type="button" class="btn sm ghost" id="el-retry">Retry</button>` : ''].filter(Boolean).join(' · ') || `${IV_LABEL[o.iv]} replays`],
       ['Kept of best open profit', pct(median(caps)), 'median, winning & breakeven trades'],
       [`${H[2]} ${u} after exit`, `<span class="${cls(median(afterLong))}">${rfmt(median(afterLong))}</span>`, 'median move after you got out'],
       ['Ran +2R or more after exit', `${leftBig}/${rows.filter((x) => x.after?.run != null).length}`, `within ${H[2]} ${u}`],
@@ -277,23 +300,26 @@ function render(ivs) {
       <td class="r num">${nf0.format(st.avgBars)} ${o.iv === 'day' ? 'd' : 'bars'}</td><td class="r num ${cls(st.perMonth)}"><b>${rfmt(st.perMonth)}</b>${st.perMonth === bestPM ? ' ⚡' : ''}</td>
       <td class="r num">${st.worstStreak}</td><td class="r num neg">${rfmt(st.maxDD, 1)}</td></tr>`).join('')}
     </tbody></table></div>
+    ${(() => { const add = rows.filter((x) => hasAdds(x.t)); if (!add.length) return ''; const real = add.reduce((a, x) => a + (x.ex?.real ?? 0), 0); const unit = add.reduce((a, x) => a + (x.ex?.actual ?? 0), 0);
+      return `<div class="faint" style="font-size:12px;margin-top:10px">➕ ${add.length} trade${add.length > 1 ? 's' : ''} had adds. With the adds you made <b class="${cls(real)}">${rfmt(real, 1)}</b> on them, vs <b class="${cls(unit)}">${rfmt(unit, 1)}</b> on the first buy alone — that difference is what pyramiding earned (or cost), separate from your exits.</div>`; })()}
     <div class="faint" style="font-size:12px;margin-top:10px">🏆 most total R · ⚡ fastest (most R per month in trades). Pick a rule now and test it on your next 30 trades before switching — the best rule on a small sample often just fits those trades.</div>
   </section>
 
   <section class="card"><header class="card-h"><h3>Trade by trade: did you leave money on the table?</h3><span class="sub">R from your exit price · + means the stock kept going your way</span></header>
-    <div class="table-wrap"><table class="tbl"><thead><tr><th>Instrument</th><th>Exit</th><th class="r">Held</th><th class="r">Your R</th><th class="r" title="Best open profit while you held">Best open</th><th class="r" title="Share of the best open profit you kept">Kept</th>
+    <div class="table-wrap"><table class="tbl"><thead><tr><th>Instrument</th><th>Exit</th><th class="r">Held</th><th class="r" title="Your exits on the first buy">Your R</th><th class="r" title="Best open profit while you held">Best open</th><th class="r" title="Share of the best open profit you kept">Kept</th>
       ${H.map((h) => `<th class="r">+${h} ${o.iv === 'day' ? 'd' : 'bars'}</th>`).join('')}<th class="r" title="Best move after exit within ${H[2]} ${u}">Best run after</th><th></th></tr></thead><tbody>
     ${[...rows].reverse().map((x) => {
       const a = x.after; const run = a?.run; const tag = x.t.exitReason === 'Session end' ? '<span class="pill" title="The replay window ended — not your decision">⏹ data end</span>'
         : run != null && run >= 3 ? '<span class="pill neg">left a lot</span>' : run != null && run < 1 && (a.at[H[2]] ?? 0) < 0 ? '<span class="pill pos">good exit</span>' : '';
       return `<tr><td><span class="sym">${ctx.esc(x.s.symbol)}</span> <span class="faint">${new Date(x.s.start).toLocaleDateString('en-IN', { month: 'short', year: 'numeric' })}</span></td>
         <td class="faint">${ctx.esc(x.t.exitReason || '')}</td><td class="r num">${x.sims.actual?.bars ?? '—'}</td>
-        <td class="r num ${cls(x.ex?.actual)}">${rfmt(x.ex?.actual)}</td><td class="r num">${rfmt(x.ex?.best)}</td><td class="r num">${pct(x.ex?.capture)}</td>
+        <td class="r num ${cls(x.ex?.actual)}">${rfmt(x.ex?.actual)}${hasAdds(x.t) ? `<div class="faint" style="font-size:11px" title="Including your adds">with adds ${rfmt(x.ex?.real)}</div>` : ''}</td><td class="r num">${rfmt(x.ex?.best)}</td><td class="r num">${pct(x.ex?.capture)}</td>
         ${H.map((h) => `<td class="r num ${cls(a?.at[h])}">${rfmt(a?.at[h])}</td>`).join('')}
         <td class="r num ${cls(run)}">${rfmt(run)}</td><td>${tag}</td></tr>`;
     }).join('')}
     </tbody></table></div></section>`;
 
+  document.getElementById('el-retry')?.addEventListener('click', () => mountExitLab());
   const f = document.getElementById('el-form');
   f.addEventListener('change', () => {
     const n = Math.max(2, Math.min(250, Math.round(Number(f.n.value) || 21)));

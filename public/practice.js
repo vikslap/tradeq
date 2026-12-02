@@ -352,7 +352,7 @@ async function startSession(body, { rethrow = false } = {}) {
     const data = await loadCandles(body);
     if (data.startIndex < 30) throw new Error('Not enough history before that date for this instrument. Try a later date or another stock.');
     if (data.candles.length - data.startIndex < 10) throw new Error('Not enough data after that date. Pick an earlier start.');
-    const session = await ctx.api('/api/practice/sessions', { method: 'POST', body: { ...body, start: new Date(data.candles[data.startIndex][0]).toISOString() } });
+    const session = await ctx.api('/api/practice/sessions', { method: 'POST', body: { ...body, fwd: data.fwd, start: new Date(data.candles[data.startIndex][0]).toISOString() } });
     session.startIndex = data.startIndex; session.cursor = data.startIndex - 1;
     await ctx.api(`/api/practice/sessions/${session.id}`, { method: 'PUT', body: { startIndex: session.startIndex, cursor: session.cursor } });
     G = { session, data, cursor: session.cursor, position: null, trades: [], pendingExit: false, pending: null };
@@ -393,8 +393,18 @@ async function skipChart() {
   await newSurprise({ interval: s.interval, blind: s.blind, capital: s.capital, risk: s.risk }, s.symbol);
 }
 
+/**
+ * How many calendar days a session's replay runs. Saved on new sessions; daily sessions made
+ * before longer replays shipped (2 Dec 2026) ran 300 days, so they keep ending where they did.
+ */
+export function fwdOf(s) {
+  if (s?.fwd > 0) return s.fwd;
+  if (s?.interval === 'day' && s.createdAt && Date.parse(s.createdAt) < Date.parse('2026-12-02T04:30:00Z')) return 300;
+  return null;
+}
 async function loadCandles(s) {
   const qs = new URLSearchParams({ exchange: s.exchange, symbol: s.symbol, interval: s.interval, start: s.start });
+  if (fwdOf(s)) qs.set('fwd', fwdOf(s));
   return ctx.api(`/api/practice/candles?${qs}${await tokenParam(s.exchange, s.symbol)}`);
 }
 
@@ -520,8 +530,15 @@ function next(n = 1) {
       }
     }
     if (G.pendingAdd && G.position) {
-      G.position = addUnit(G.position, c[1], G.pendingAdd, G.cursor, new Date(c[0]).toISOString());
-      ctx.toast(`<div class="t-h">➕ Added ${nf0.format(G.pendingAdd)} @ ${nf2.format(c[1])}</div><div class="muted" style="font-size:12px;margin-top:4px">New average ${nf2.format(avgEntry(G.position))}</div>`);
+      // Re-check the budget at the actual fill: the add was sized on the last close, and a gap
+      // up at the open makes each extra share riskier.
+      const room = maxAdd(G.position, c[1], G.session.risk);
+      const q = Math.min(G.pendingAdd, room);
+      if (q > 0) {
+        G.position = addUnit(G.position, c[1], q, G.cursor, new Date(c[0]).toISOString());
+        const cut = q < G.pendingAdd ? `<div class="muted" style="font-size:12px;margin-top:4px">Cut from ${nf0.format(G.pendingAdd)}: the open was ${nf2.format(c[1])}, so more would have risked over your ₹${nf0.format(G.session.risk)} budget.</div>` : '';
+        ctx.toast(`<div class="t-h">➕ Added ${nf0.format(q)} @ ${nf2.format(c[1])}</div><div class="muted" style="font-size:12px;margin-top:4px">New average ${nf2.format(avgEntry(G.position))}</div>${cut}`);
+      } else ctx.toast(`<div class="t-h">Add skipped</div><div class="muted" style="font-size:12px;margin-top:4px">The open (${nf2.format(c[1])}) left no room within your ₹${nf0.format(G.session.risk)} budget.</div>`, 'err');
     }
     G.pendingAdd = 0;
     const { position, closed, parts } = stepBar(G.position, c, G.cursor, { pendingExit: G.pendingExit, partialQty: G.pendingPartial || 0, skipTarget });

@@ -99,11 +99,38 @@ test('rule stats: R per month held, losing run and drawdown', () => {
   assert.equal(st.perMonth, 0);
 });
 
-test('analyse skips trades without a stop or candles, and runs every rule', () => {
+test('analyse separates trades without a stop from ones whose candles failed, and runs every rule', () => {
   const cs = mk(flat(40));
   const sessions = [{ id: 'a', trades: [trade({ exitBar: 10, exitPrice: 110 }), trade({ initialStop: null, exitBar: 10, exitPrice: 110 })] }, { id: 'b', trades: [trade({ exitBar: 9, exitPrice: 90 })] }];
   const out = analyse(sessions, (s) => (s.id === 'a' ? cs : null), { n: 21, p: 15 });
-  assert.equal(out.rows.length, 1); assert.equal(out.skipped, 2);
+  assert.equal(out.rows.length, 1); assert.equal(out.skipped, 1); assert.equal(out.noData, 1); // no stop vs candles failed to load
   assert.equal(out.stats.length, exitRules().length);
   assert.equal(out.stats.find((x) => x.rule.id === 'actual').st.total, 1);
+});
+
+test('adds are left out of the comparison: your exits are scored on the first buy', async () => {
+  const { unitR, actualR } = await import('../public/exitlab.js');
+  const cs = mk([...flat(10), ...Array.from({ length: 40 }, (_, i) => [100 + i, 101 + i, 99 + i, 100 + i])]);
+  // Buy 10 @100 (stop 90), add 10 @110, sell all @130.
+  const t = trade({ qty: 20, units: [{ price: 100, qty: 10, bar: 5 }, { price: 110, qty: 10, bar: 15, inProfit: true }], exits: [{ price: 130, qty: 20, bar: 35, reason: 'Manual', pnl: 500 }], exitPrice: 130, exitBar: 35, exitReason: 'Manual' });
+  assert.equal(unitR(t), 3); // first buy alone: 100 → 130 = +3R
+  assert.equal(actualR(t), 5); // with the add: ₹500 ÷ ₹100 risk
+  assert.equal(simulate(t, cs, rule('actual')).r, 3);
+  const ex = excursion(t, cs);
+  assert.ok(ex.capture <= 1, 'kept can never exceed 100%');
+  assert.equal(ex.real, 5);
+});
+
+test('partial sales are weighted by how much of the position they sold', async () => {
+  const { unitR } = await import('../public/exitlab.js');
+  const t = trade({ exits: [{ price: 120, qty: 5, bar: 10, reason: 'Partial', pnl: 100 }, { price: 100, qty: 5, bar: 12, reason: 'Stop', pnl: 0 }], exitPrice: 110, exitBar: 12 });
+  assert.equal(unitR(t), 1); // half at +2R, half at 0R
+});
+
+test('time rules keep part sales made before the limit', () => {
+  const cs = mk([...flat(10), ...Array.from({ length: 40 }, (_, i) => [100 + i, 101 + i, 99 + i, 100 + i])]);
+  // Sold half at 120 on bar 8 (+2R), the rest at 140 on bar 45. Cap at 10 bars → rest at bar 15's close.
+  const t = trade({ exits: [{ price: 120, qty: 5, bar: 8, reason: 'Partial', pnl: 100 }, { price: 140, qty: 5, bar: 45, reason: 'Manual', pnl: 200 }], exitPrice: 130, exitBar: 45 });
+  const r = simulate(t, cs, rule('cap', { n: 10 }));
+  assert.equal(r.r, 0.5 * 2 + 0.5 * ((cs[15][4] - 100) / 10));
 });
