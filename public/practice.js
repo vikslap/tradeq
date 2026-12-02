@@ -21,7 +21,7 @@ const pick = (avoid) => { const pool = surprisePool(); let s; do s = pool[Math.f
 /** Random weekday start date with enough future data for the chosen interval. */
 export function randomStart(interval, now = Date.now(), rnd = Math.random) {
   const DAY = 86400000;
-  const [minBack, maxBack] = { day: [320, 365 * 12], '60minute': [70, 365 * 3], '15minute': [30, 365 * 2], '5minute': [10, 365 * 2] }[interval];
+  const [minBack, maxBack] = { day: [570, 365 * 12], '60minute': [70, 365 * 3], '15minute': [30, 365 * 2], '5minute': [10, 365 * 2] }[interval];
   const d = new Date(now - (minBack + rnd() * (maxBack - minBack)) * DAY);
   while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() - 1);
   d.setHours(9, 15, 0, 0);

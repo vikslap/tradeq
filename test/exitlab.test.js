@@ -82,6 +82,7 @@ test('excursion: best open profit and how much was kept', () => {
   const ex = excursion(trade({ exitBar: 7, exitPrice: 112 }), cs);
   assert.equal(ex.best, 3); assert.equal(ex.worst, -0.5); assert.equal(ex.actual, 1.2);
   assert.ok(Math.abs(ex.capture - 0.4) < 1e-9);
+  assert.equal(excursion(trade({ exitBar: 7, exitPrice: 95 }), cs).capture, null); // losers: no capture %
 });
 
 test('after exit: closes at each horizon and the best run, null when data runs out', () => {
