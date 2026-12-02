@@ -96,3 +96,88 @@ test('practice trade holding time in chart days and candles', () => {
   assert.equal(Math.round(h.days), 14); assert.equal(h.bars, 10);
   assert.equal(heldOf({ entryTime: '2023-07-03T03:45:00Z' }), null);
 });
+
+// ---------- scaling in and out ----------
+import { addUnit, exitPart, maxAdd, openRisk, avgEntry, normPos } from '../public/practice.js';
+import * as store from '../lib/store.js';
+import { init as initFileStore } from '../lib/store-file.js';
+import { mkdtempSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const scaled = (o = {}) => normPos({ side: 'LONG', qty: 100, entryPrice: 100, stop: 95, initialStop: 95, target: null, entryBar: 3, ...o }); // 1R = ₹500
+
+test('book half, then the rest stops at breakeven: R counts both sales', () => {
+  let r = exitPart(scaled(), 110, 50, 10, Date.now(), 'Partial');
+  assert.equal(r.closed, null); assert.equal(r.position.qty, 50); assert.equal(r.part.pnl, 500);
+  const p = { ...r.position, stop: 100 };
+  const { closed, parts } = stepBar(p, bar(101, 102, 99, 100), 12);
+  assert.equal(parts.length, 1); assert.equal(closed.exitReason, 'Stop');
+  assert.equal(closed.qty, 100); assert.equal(closed.exitPrice, 105); // average exit
+  assert.equal(tradeResult(closed).r, 1);
+});
+
+test('partial sale at the next open via stepBar keeps the rest running', () => {
+  const { position, closed, parts } = stepBar(scaled(), bar(108, 109, 107, 108), 9, { partialQty: 30 });
+  assert.equal(closed, null); assert.equal(position.qty, 70); assert.equal(parts[0].price, 108);
+  assert.equal(tradeResult(position).pnl, 240);
+});
+
+test('pyramiding: room to add once the stop is at breakeven; R measured on the first unit', () => {
+  const p = scaled({ stop: 100 });
+  assert.equal(openRisk(p), 0);
+  assert.equal(maxAdd(p, 110, 500), 50); // ₹500 budget ÷ ₹10 to the stop
+  assert.equal(maxAdd(scaled(), 110, 500), 0); // first unit already uses the budget
+  const added = addUnit(p, 110, 50, 8, null);
+  assert.equal(added.qty, 150); assert.ok(Math.abs(avgEntry(added) - 103.333) < 0.01); assert.equal(added.units[1].inProfit, true);
+  const { closed } = stepBar({ ...added, target: 130 }, bar(125, 131, 124, 130), 20);
+  assert.ok(Math.abs(tradeResult(closed).pnl - (30 * 100 + 20 * 50)) < 1e-6);
+  assert.ok(Math.abs(tradeResult(closed).r - 8) < 1e-9); // ₹4,000 on ₹500 of original risk
+});
+
+test('average cost after a partial sale and a later add (like Zerodha)', () => {
+  let p = exitPart(scaled(), 120, 50, 5, Date.now(), 'Partial').position; // 50 left at avg 100
+  p = addUnit(p, 130, 50, 6, null);
+  assert.equal(avgEntry(p), 115);
+  const done = exitPart(p, 140, 100, 7, Date.now(), 'Manual').closed;
+  assert.equal(tradeResult(done).pnl, 50 * 20 + 100 * 25);
+  assert.equal(tradeResult(done).pnl, (120 * 50 + 140 * 100) - (100 * 100 + 130 * 50)); // = all sales − all buys
+});
+
+test('scale-out order fills intrabar; the stop still comes first when a bar hits both', () => {
+  const p = { ...scaled(), scaleOut: { price: 110, qty: 40 } };
+  const a = stepBar(p, bar(105, 111, 104, 109), 6);
+  assert.equal(a.position.qty, 60); assert.equal(a.parts[0].reason, 'Scale-out'); assert.equal(a.position.scaleOut, null);
+  const b = stepBar(p, bar(105, 112, 94, 100), 6);
+  assert.equal(b.closed.exitReason, 'Stop'); assert.equal(b.closed.exits.length, 1);
+  const g = stepBar(p, bar(113, 114, 112, 113), 6);
+  assert.equal(g.parts[0].price, 113); assert.equal(g.parts[0].reason, 'Scale-out (gap)');
+});
+
+test('XP: pyramiding a winner and booking partial profit are rewarded, adding to a loser is not', () => {
+  const win = exitPart(addUnit(scaled({ stop: 100 }), 110, 50, 8, null), 120, 150, 9, Date.now(), 'Manual').closed;
+  assert.ok(scoreTrade(win, 500).some((i) => i.label === 'Pyramided a winner'));
+  const loser = addUnit(scaled(), 97, 50, 8, null);
+  assert.equal(loser.units[1].inProfit, false);
+  const lost = exitPart(loser, 95, 150, 9, Date.now(), 'Stop').closed;
+  assert.ok(scoreTrade(lost, 500).some((i) => i.label.startsWith('Added to a loser') && i.xp < 0));
+  const part = exitPart(exitPart(scaled(), 110, 50, 5, Date.now(), 'Partial').position, 100, 50, 6, Date.now(), 'Stop').closed;
+  assert.ok(scoreTrade(part, 500).some((i) => i.label === 'Booked partial profit'));
+});
+
+test('older single-entry trades still score and compute as before', () => {
+  const t = { side: 'LONG', qty: 100, entryPrice: 100, initialStop: 95, exitPrice: 110 };
+  assert.equal(tradeResult(t).r, 2);
+  assert.equal(avgEntry(t), 100);
+});
+
+test('store keeps units, partial sales, average cost and scale-out orders', () => {
+  initFileStore(mkdtempSync(path.join(os.tmpdir(), 'tq-')));
+  const s = store.createPracticeSession({ symbol: 'ITC', exchange: 'NSE', interval: 'day', start: '2024-01-02T03:45:00Z' });
+  const pos = { ...exitPart(addUnit(scaled({ stop: 100 }), 110, 50, 8, '2024-02-01T03:45:00Z'), 115, 30, 9, Date.now(), 'Partial').position, scaleOut: { price: 125, qty: 40 } };
+  const out = store.updatePracticeSession(s.id, { position: pos });
+  assert.equal(out.position.units.length, 2); assert.equal(out.position.exits.length, 1);
+  assert.equal(out.position.exits[0].pnl, pos.exits[0].pnl); assert.equal(out.position.avg, pos.avg);
+  assert.deepEqual(out.position.scaleOut, { price: 125, qty: 40 });
+  store.deletePracticeSession(s.id);
+});

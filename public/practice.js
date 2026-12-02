@@ -68,35 +68,109 @@ export function checkOrder({ type, side, price, stop, target }, last) {
   return null;
 }
 
-export function stepBar(position, bar, barIndex, { pendingExit = false, skipTarget = false } = {}) {
-  if (!position) return { position: null, closed: null };
+// ---------- scaling in and out ----------
+// A position keeps every buy in `units` (the first is the original entry) and every partial
+// sale in `exits`. `qty` is what's still open. R is always measured against the original
+// entry's risk (first unit × initial stop), so adding to a winner raises R and booking part
+// of it locks R in — the same yardstick as a single-entry trade.
+
+/** Give an older single-entry position its units/exits lists. */
+export function normPos(p) {
+  if (!p || p.units?.length) return p ? { exits: [], ...p } : p;
+  return { ...p, units: [{ price: p.entryPrice, qty: p.qty, bar: p.entryBar ?? null, time: p.entryTime ?? null }], exits: p.exits || [] };
+}
+/** Average entry price of what's still open (average-cost, like Zerodha). */
+export function avgEntry(p) {
+  const n = normPos(p); if (!n) return null;
+  if (n.avg != null) return n.avg;
+  const q = n.units.reduce((a, u) => a + u.qty, 0);
+  return q ? n.units.reduce((a, u) => a + u.price * u.qty, 0) / q : n.entryPrice;
+}
+
+/** Buy more (or short more) at `price`. Average cost is recomputed over the open quantity. */
+export function addUnit(position, price, qty, barIndex, time) {
+  const p = normPos(position); const d = dirOf(p.side); const avg = avgEntry(p);
+  const u = { price: round2(price), qty, bar: barIndex, time, inProfit: (price - avg) * d > 0 };
+  const newAvg = (avg * p.qty + price * qty) / (p.qty + qty);
+  return { ...p, units: [...p.units, u], qty: p.qty + qty, avg: newAvg };
+}
+
+/** Sell `qty` of the position at `price`. Returns { position (null once flat), closed, part }. */
+export function exitPart(position, price, qty, barIndex, ts, reason) {
+  const p = normPos(position); const q = Math.min(qty, p.qty); const d = dirOf(p.side); const avg = avgEntry(p);
+  const part = { price: round2(price), qty: q, bar: barIndex, time: new Date(ts).toISOString(), reason, pnl: (price - avg) * d * q };
+  const exits = [...p.exits, part]; const left = p.qty - q;
+  if (left > 0) return { position: { ...p, exits, qty: left, avg, scaleOut: p.scaleOut && p.scaleOut.qty > left ? { ...p.scaleOut, qty: left } : p.scaleOut }, closed: null, part };
+  return { position: null, closed: finalize({ ...p, exits }), part };
+}
+
+/** The closed trade: total quantity, average exit, last exit's bar/time/reason. */
+function finalize(p) {
+  const total = p.units.reduce((a, u) => a + u.qty, 0);
+  const out = p.exits.reduce((a, e) => a + e.qty, 0);
+  const { avg, scaleOut, ...rest } = p;
+  const last = p.exits.at(-1);
+  return { ...rest, qty: total, exitPrice: round2(p.exits.reduce((a, e) => a + e.price * e.qty, 0) / (out || 1)), exitBar: last.bar, exitTime: last.time, exitReason: last.reason };
+}
+
+/** Largest add that keeps the whole position's risk to the stop within `budget` (₹). */
+export function maxAdd(position, price, budget) {
+  const p = normPos(position); if (p.stop == null) return 0;
+  const d = dirOf(p.side); const per = (price - p.stop) * d; if (per <= 0) return 0;
+  const openRisk = Math.max(0, (avgEntry(p) - p.stop) * d * p.qty);
+  return Math.max(0, Math.floor((budget - openRisk) / per));
+}
+/** ₹ at risk if the stop is hit now, on what's still open (0 once the stop is past breakeven). */
+export const openRisk = (position) => { const p = normPos(position); if (!p || p.stop == null) return null; return Math.max(0, (avgEntry(p) - p.stop) * dirOf(p.side) * p.qty); };
+
+/**
+ * Advance a position through one bar. Market orders fill at the bar's open; stops, scale-out
+ * orders and targets fill intrabar, at the open if the bar gaps past them. If a bar touches
+ * the stop and anything else, the stop is assumed first (conservative).
+ * Returns { position, closed, parts } — `parts` lists partial sales made on this bar.
+ */
+export function stepBar(position, bar, barIndex, { pendingExit = false, partialQty = 0, skipTarget = false } = {}) {
+  if (!position) return { position: null, closed: null, parts: [] };
   const [ts, o, h, l] = bar;
-  const d = dirOf(position.side);
-  const close = (price, reason) => ({ position: null, closed: { ...position, exitPrice: round2(price), exitBar: barIndex, exitTime: new Date(ts).toISOString(), exitReason: reason } });
-  if (pendingExit) return close(o, 'Manual');
-  const { stop, target } = position;
+  let p = normPos(position);
+  const d = dirOf(p.side);
+  const parts = [];
+  const sell = (price, qty, reason) => { const r = exitPart(p, price, qty, barIndex, ts, reason); parts.push(r.part); p = r.position; return r.closed ? { position: null, closed: r.closed, parts } : null; };
+  if (pendingExit) return sell(o, p.qty, 'Manual');
+  if (partialQty > 0) { const done = sell(o, partialQty, 'Partial'); if (done) return done; }
+  const { stop, target } = p;
   if (stop != null) {
     const gapped = d > 0 ? o <= stop : o >= stop;
     const touched = d > 0 ? l <= stop : h >= stop;
-    if (gapped) return close(o, 'Stop (gap)');
-    if (touched) return close(stop, 'Stop');
+    if (gapped) return sell(o, p.qty, 'Stop (gap)');
+    if (touched) return sell(stop, p.qty, 'Stop');
   }
-  // On the bar an order filled intrabar we can't know if the target came after the
+  // On the bar an order filled intrabar we can't know if a target came after the
   // fill, so only the stop is checked (conservative).
+  if (!skipTarget && p.scaleOut) {
+    const so = p.scaleOut;
+    const gapped = d > 0 ? o >= so.price : o <= so.price;
+    const touched = d > 0 ? h >= so.price : l <= so.price;
+    if (gapped || touched) { p = { ...p, scaleOut: null }; const done = sell(gapped ? o : so.price, so.qty, gapped ? 'Scale-out (gap)' : 'Scale-out'); if (done) return done; }
+  }
   if (target != null && !skipTarget) {
     const gapped = d > 0 ? o >= target : o <= target;
     const touched = d > 0 ? h >= target : l <= target;
-    if (gapped) return close(o, 'Target (gap)');
-    if (touched) return close(target, 'Target');
+    if (gapped) return sell(o, p.qty, 'Target (gap)');
+    if (touched) return sell(target, p.qty, 'Target');
   }
-  return { position, closed: null };
+  return { position: p, closed: null, parts };
 }
 const round2 = (v) => Math.round(v * 100) / 100;
 
+/** P&L and R of a trade. Open positions count only what's been sold so far. */
 export function tradeResult(t) {
   const d = dirOf(t.side);
-  const pnl = t.exitPrice != null ? (t.exitPrice - t.entryPrice) * d * t.qty : null;
-  const risk = t.initialStop != null ? Math.abs(t.entryPrice - t.initialStop) * t.qty : null;
+  const firstQty = t.units?.length ? t.units[0].qty : t.qty;
+  const risk = t.initialStop != null ? Math.abs(t.entryPrice - t.initialStop) * firstQty : null;
+  let pnl;
+  if (t.exits?.length) pnl = t.exits.reduce((a, e) => a + (e.pnl ?? 0), 0);
+  else pnl = t.exitPrice != null ? (t.exitPrice - t.entryPrice) * d * t.qty : null;
   return { pnl, r: pnl != null && risk > 0 ? pnl / risk : null, risk };
 }
 
@@ -109,6 +183,13 @@ export function scoreTrade(t, riskLimit) {
   if (risk != null) items.push(risk <= riskLimit * 1.05 ? { xp: 5, label: 'Risk within limit' } : { xp: -10, label: 'Oversized risk' });
   if (t.widened) items.push({ xp: -10 * Math.min(3, t.widened), label: `Widened stop ${t.widened}×` });
   if (r != null && r < 0 && r >= -1.1) items.push({ xp: 10, label: 'Loss kept within 1R' });
+  const adds = (t.units || []).slice(1);
+  if (adds.length) {
+    const bad = adds.filter((u) => !u.inProfit).length;
+    items.push(bad ? { xp: -10 * Math.min(3, bad), label: `Added to a loser ${bad}×` } : { xp: 5, label: 'Pyramided a winner' });
+  }
+  const booked = (t.exits || []).filter((e) => e.qty < (t.qty || Infinity) && e.pnl > 0 && /Partial|Scale-out/.test(e.reason));
+  if (booked.length) items.push({ xp: 5, label: 'Booked partial profit' });
   if (r != null && r >= 3) items.push({ xp: 15, label: 'Let it run (3R+)' });
   else if (r != null && r >= 2) items.push({ xp: 10, label: '2R+ winner' });
   return items;
@@ -323,7 +404,7 @@ async function resume(id, review = false) {
     const data = await loadCandles(s);
     if (review) return openReview(s, data);
     const pend = s.pending ? { ...s.pending, type: s.pending.orderType, price: s.pending.orderPrice } : null;
-    G = { session: s, data, cursor: s.cursor ?? s.startIndex - 1, position: s.position, trades: [...(s.trades || [])], pendingExit: false, pending: pend };
+    G = { session: s, data, cursor: s.cursor ?? s.startIndex - 1, position: normPos(s.position), trades: [...(s.trades || [])], pendingExit: false, pending: pend };
     await ctx.reload();
   } catch (e) { ctx.toast(ctx.esc(e.message), 'err'); }
 }
@@ -384,12 +465,24 @@ function emaLine(cs, n, iv) {
   });
 }
 
+/** Chart markers for every buy, add and sale of a trade (older trades: one entry, one exit). */
+function fillMarks(t, cs, iv, C) {
+  const long = t.side === 'LONG'; const out = [];
+  const n = normPos(t);
+  n.units.forEach((u, i) => { if (cs[u.bar]) out.push({ time: toTime(cs[u.bar][0], iv), position: long ? 'belowBar' : 'aboveBar', color: C.accent, shape: long ? 'arrowUp' : 'arrowDown', text: `${i ? 'Add' : long ? 'Buy' : 'Short'} ${i ? `${nf0.format(u.qty)} ` : ''}${nf2.format(u.price)}` }); });
+  if (n.exits.length) n.exits.forEach((e) => { if (cs[e.bar]) out.push({ time: toTime(cs[e.bar][0], iv), position: long ? 'aboveBar' : 'belowBar', color: C.gold, shape: 'circle', text: `${e.reason} ${e.qty < (n.units.reduce((a, u) => a + u.qty, 0)) ? `${nf0.format(e.qty)} ` : ''}${nf2.format(e.price)}` }); });
+  else if (t.exitBar != null && cs[t.exitBar]) out.push({ time: toTime(cs[t.exitBar][0], iv), position: long ? 'aboveBar' : 'belowBar', color: C.gold, shape: 'circle', text: `${t.exitReason} ${nf2.format(t.exitPrice)}` });
+  return out;
+}
+
 function refreshOverlays() {
   for (const l of G.lines) G.series.removePriceLine(l);
   G.lines = [];
   const p = G.position; const C = G.C;
   if (p) {
-    G.lines.push(G.series.createPriceLine({ price: p.entryPrice, title: 'ENTRY', color: C.accent, lineWidth: 2, lineStyle: LineStyle.Solid }));
+    const multi = (p.units?.length || 1) > 1;
+    G.lines.push(G.series.createPriceLine({ price: multi ? avgEntry(p) : p.entryPrice, title: multi ? 'AVG' : 'ENTRY', color: C.accent, lineWidth: 2, lineStyle: LineStyle.Solid }));
+    if (p.scaleOut) G.lines.push(G.series.createPriceLine({ price: p.scaleOut.price, title: `SELL ${nf0.format(p.scaleOut.qty)}`, color: C.gold, lineStyle: LineStyle.Dashed }));
     if (p.stop != null) G.lines.push(G.series.createPriceLine({ price: p.stop, title: 'SL', color: C.red, lineStyle: LineStyle.Dashed }));
     if (p.target != null) G.lines.push(G.series.createPriceLine({ price: p.target, title: 'TGT', color: C.green, lineStyle: LineStyle.Dashed }));
   }
@@ -401,11 +494,7 @@ function refreshOverlays() {
   }
   const iv = G.data.interval; const cs = G.data.candles;
   const marks = [];
-  for (const t of [...G.trades, ...(p ? [p] : [])]) {
-    const long = t.side === 'LONG';
-    if (cs[t.entryBar]) marks.push({ time: toTime(cs[t.entryBar][0], iv), position: long ? 'belowBar' : 'aboveBar', color: C.accent, shape: long ? 'arrowUp' : 'arrowDown', text: `${long ? 'Buy' : 'Short'} ${nf2.format(t.entryPrice)}` });
-    if (t.exitBar != null && cs[t.exitBar]) marks.push({ time: toTime(cs[t.exitBar][0], iv), position: long ? 'aboveBar' : 'belowBar', color: C.gold, shape: 'circle', text: `${t.exitReason} ${nf2.format(t.exitPrice)}` });
-  }
+  for (const t of [...G.trades, ...(p ? [p] : [])]) marks.push(...fillMarks(t, cs, iv, C));
   marks.sort((a, b) => (a.time > b.time ? 1 : a.time < b.time ? -1 : 0));
   G.markers.setMarkers(marks);
 }
@@ -430,9 +519,18 @@ function next(n = 1) {
         G.pending = null;
       }
     }
-    const { position, closed } = stepBar(G.position, c, G.cursor, { pendingExit: G.pendingExit, skipTarget });
-    G.pendingExit = false;
+    if (G.pendingAdd && G.position) {
+      G.position = addUnit(G.position, c[1], G.pendingAdd, G.cursor, new Date(c[0]).toISOString());
+      ctx.toast(`<div class="t-h">➕ Added ${nf0.format(G.pendingAdd)} @ ${nf2.format(c[1])}</div><div class="muted" style="font-size:12px;margin-top:4px">New average ${nf2.format(avgEntry(G.position))}</div>`);
+    }
+    G.pendingAdd = 0;
+    const { position, closed, parts } = stepBar(G.position, c, G.cursor, { pendingExit: G.pendingExit, partialQty: G.pendingPartial || 0, skipTarget });
+    G.pendingExit = false; G.pendingPartial = 0;
     G.position = position;
+    if (!closed && parts?.length) {
+      for (const x of parts) ctx.toast(`<div class="t-h"><span class="${cls(x.pnl)} mono">${money(x.pnl)}</span><span>${x.reason} · sold ${nf0.format(x.qty)} @ ${nf2.format(x.price)}</span></div><div class="muted" style="font-size:12px;margin-top:4px">${nf0.format(position.qty)} still open</div>`);
+      stopAuto(); save(true);
+    }
     G.series.update(bar(c)); G.vol.update(volBar(c));
     if (G.rsS && G.rsAll[G.cursor] != null) G.rsS.update({ time: toTime(c[0], G.data.interval), value: G.rsAll[G.cursor] });
     if (G.brS) G.brS.update(brPoint(c, G.cursor));
@@ -477,7 +575,7 @@ async function finishSession({ review }) {
   stopAuto(); clearTimeout(saveTimer);
   if (G.position) { // close any open position at the last close
     const c = lastBar();
-    G.trades.push({ ...G.position, exitPrice: c[4], exitBar: G.cursor, exitTime: new Date(c[0]).toISOString(), exitReason: 'Session end' });
+    G.trades.push(exitPart(G.position, c[4], G.position.qty, G.cursor, c[0], 'Session end').closed);
     G.position = null;
   }
   const s = await ctx.api(`/api/practice/sessions/${G.session.id}`, { method: 'PUT', body: { cursor: G.cursor, trades: G.trades, position: null, pending: null, status: 'done' } });
@@ -497,9 +595,9 @@ function paint() {
   document.getElementById('pa-date').textContent = blind ? `Bar ${G.cursor - G.session.startIndex + 1}` : c ? fmtBar(c[0], iv) : '';
   document.getElementById('pa-left').textContent = `${G.data.candles.length - 1 - G.cursor} bars left`;
   paintMarket(blind);
-  const realised = G.trades.reduce((a, t) => a + (tradeResult(t).pnl || 0), 0);
   const p = G.position;
-  const unreal = p ? (c[4] - p.entryPrice) * dirOf(p.side) * p.qty : 0;
+  const realised = G.trades.reduce((a, t) => a + (tradeResult(t).pnl || 0), 0) + (p ? tradeResult(p).pnl || 0 : 0);
+  const unreal = p ? (c[4] - avgEntry(p)) * dirOf(p.side) * p.qty : 0;
   const totalR = G.trades.reduce((a, t) => a + (tradeResult(t).r || 0), 0);
   document.getElementById('pa-account').innerHTML = `
     <div class="stat-line"><span class="muted">Equity</span><b>${money(s.capital + realised + unreal).replace('+', '')}</b></div>
@@ -508,9 +606,17 @@ function paint() {
     <div class="stat-line"><span class="muted">Session R</span><b class="${cls(totalR)}">${rfmt(totalR)}</b></div>
     <div class="stat-line"><span class="muted">Last close</span><b>${nf2.format(c[4])}</b></div>`;
   document.getElementById('pa-ticket').innerHTML = p ? positionHtml(p, c) : G.pending ? pendingHtml(G.pending, c) : ticketHtml(c);
-  document.getElementById('pa-log').innerHTML = G.trades.length ? `<table class="tbl"><tbody>${[...G.trades].reverse().map((t) => { const { pnl, r } = tradeResult(t); return `<tr><td><span class="side ${t.side}">${t.side === 'LONG' ? 'L' : 'S'}</span></td><td class="num">${nf2.format(t.entryPrice)} → ${nf2.format(t.exitPrice)}</td><td class="faint">${ctx.esc(t.exitReason)}</td><td class="r num ${cls(pnl)}">${rfmt(r)}</td></tr>`; }).join('')}</tbody></table>` : '<div class="empty-sm">No paper trades yet.</div>';
+  document.getElementById('pa-log').innerHTML = G.trades.length ? `<table class="tbl"><tbody>${[...G.trades].reverse().map((t) => { const { pnl, r } = tradeResult(t); return `<tr><td><span class="side ${t.side}">${t.side === 'LONG' ? 'L' : 'S'}</span></td><td class="num">${nf2.format(avgEntry(t))} → ${nf2.format(t.exitPrice)}${fillCount(t)}</td><td class="faint">${ctx.esc(t.exitReason)}</td><td class="r num ${cls(pnl)}">${rfmt(r)}</td></tr>`; }).join('')}</tbody></table>` : '<div class="empty-sm">No paper trades yet.</div>';
   bindTicket();
 }
+
+const fillCount = (t) => { const a = (t.units?.length || 1) - 1; const b = (t.exits?.length || 1) - 1; return a || b ? ` <span class="faint" title="Averages over every buy and sale">(${[a ? `${a} add${a > 1 ? 's' : ''}` : '', b ? `${b} partial${b > 1 ? 's' : ''}` : ''].filter(Boolean).join(', ')})</span>` : ''; };
+const fillList = (t) => {
+  if ((t.units?.length || 1) < 2 && (t.exits?.length || 1) < 2) return '';
+  const u = (t.units || []).map((x, i) => `${i ? 'add' : 'buy'} ${nf0.format(x.qty)} @ ${nf2.format(x.price)}`);
+  const e = (t.exits || []).map((x) => `${x.reason.toLowerCase()} ${nf0.format(x.qty)} @ ${nf2.format(x.price)}`);
+  return `<div class="faint" style="font-size:11.5px;white-space:normal">${[...u, ...e].join(' · ')}</div>`;
+};
 
 function ticketHtml(c) {
   return `<header class="card-h" style="margin-bottom:10px"><h3>Plan a trade</h3><span class="sub" id="pa-osub">fills at next open</span></header>
@@ -541,15 +647,34 @@ function pendingHtml(o, c) {
 }
 
 function positionHtml(p, c) {
-  const unreal = (c[4] - p.entryPrice) * dirOf(p.side) * p.qty;
-  const r = p.initialStop != null ? unreal / (Math.abs(p.entryPrice - p.initialStop) * p.qty) : null;
-  return `<header class="card-h" style="margin-bottom:10px"><h3><span class="side ${p.side}">${p.side}</span> ${nf0.format(p.qty)} @ ${nf2.format(p.entryPrice)}</h3><b class="mono ${cls(unreal)}">${rfmt(r)}</b></header>
+  const d = dirOf(p.side); const avg = avgEntry(p);
+  const { pnl: booked, risk } = tradeResult(p);
+  const unreal = (c[4] - avg) * d * p.qty;
+  const r = risk ? ((booked || 0) + unreal) / risk : null;
+  const budget = G.session.risk; const room = maxAdd(p, c[4], budget); const or = openRisk(p);
+  const winning = (c[4] - avg) * d > 0;
+  const so = p.scaleOut;
+  return `<header class="card-h" style="margin-bottom:10px"><h3><span class="side ${p.side}">${p.side}</span> ${nf0.format(p.qty)} @ ${nf2.format(avg)}</h3><b class="mono ${cls(r)}" title="Booked + open P&L ÷ the original trade's risk">${rfmt(r)}</b></header>
+    ${fillList(p)}${booked ? `<div class="faint" style="font-size:12px;margin:4px 0 8px">Booked so far: <b class="${cls(booked)}">${money(booked)}</b></div>` : ''}
     <form id="pa-manage" class="stack" style="gap:10px">
       <div class="grid-2"><div class="field"><label>Stop-loss</label><input class="input num" name="stop" type="number" step="any" value="${p.stop ?? ''}"></div><div class="field"><label>Target</label><input class="input num" name="target" type="number" step="any" value="${p.target ?? ''}"></div></div>
-      <div class="row"><button class="btn" type="submit">Update stop / target</button><button class="btn danger" type="button" data-pa="close">Exit at next open</button></div>
+      <div class="row"><button class="btn" type="submit">Update stop / target</button><button class="btn danger" type="button" data-pa="close">Exit all at next open</button></div>
       <div class="faint" style="font-size:12px">Trailing the stop is free; widening it costs practice XP.</div>
       <div class="err" id="pa-merr"></div>
-    </form>`;
+    </form>
+    <div class="stack pa-scale" style="gap:8px;margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
+      <b style="font-size:13px">📤 Book part</b>
+      <div class="input-row"><input class="input num" id="pa-part-qty" type="number" min="1" max="${p.qty}" step="1" placeholder="Qty"><button type="button" class="btn sm" data-pa="frac" data-f="3">⅓</button><button type="button" class="btn sm" data-pa="frac" data-f="2">½</button><button type="button" class="btn sm" data-pa="partial">Sell at next open</button></div>
+      <div class="input-row"><input class="input num" id="pa-so-px" type="number" step="any" placeholder="…or sell it when price reaches" value="${so ? so.price : ''}"><button type="button" class="btn sm" data-pa="scale-set">${so ? 'Update order' : 'Set order'}</button>${so ? '<button type="button" class="btn sm ghost" data-pa="scale-cancel">Cancel</button>' : ''}</div>
+      ${so ? `<div class="faint" style="font-size:12px">⏳ Selling ${nf0.format(so.qty)} when price reaches ${nf2.format(so.price)} (${risk ? `+${(((so.price - p.entryPrice) * d) / (risk / (p.units[0].qty))).toFixed(1)}R` : ''})</div>` : ''}
+    </div>
+    <div class="stack pa-scale" style="gap:8px;margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
+      <b style="font-size:13px">➕ Add to position</b>
+      <div class="input-row"><input class="input num" id="pa-add-qty" type="number" min="1" step="1" placeholder="Qty"><button type="button" class="btn sm" data-pa="add-size" ${room ? '' : 'disabled'}>Max ${nf0.format(room)}</button><button type="button" class="btn sm" data-pa="add">Add at next open</button></div>
+      <div class="faint" style="font-size:12px">${p.stop == null ? 'Set a stop first — adds are sized so the whole position risks no more than your budget.'
+        : `At risk if the stop is hit: <b>₹${nf0.format(or)}</b> of your ₹${nf0.format(budget)} budget.${winning ? (or === 0 ? ' Stop is at or past breakeven, so you can add a full unit.' : '') : ' <span class="neg">The trade is under water — adding now costs XP.</span>'}`}</div>
+    </div>
+    <div class="err" id="pa-serr"></div>`;
 }
 
 function bindTicket() {
@@ -606,6 +731,8 @@ function bindTicket() {
   }
 }
 
+const scaleErr = (m) => { const e = document.getElementById('pa-serr'); if (e) e.textContent = m; };
+
 export function practiceAction(name, el) {
   const id = el?.dataset?.id;
   switch (name) {
@@ -620,6 +747,32 @@ export function practiceAction(name, el) {
     case 'end': return G && endSession();
     case 'skip-chart': return skipChart();
     case 'close': if (G?.position) { G.pendingExit = true; next(); } return;
+    case 'frac': { const q = document.getElementById('pa-part-qty'); if (G?.position && q) q.value = Math.max(1, Math.floor(G.position.qty / Number(el.dataset.f))); return; }
+    case 'partial': {
+      if (!G?.position) return; const q = Math.floor(Number(document.getElementById('pa-part-qty')?.value));
+      if (!(q > 0)) return scaleErr('How many to sell? Use ⅓ or ½ for a quick fill.');
+      if (q >= G.position.qty) { G.pendingExit = true; next(); return; }
+      G.pendingPartial = q; next(); return;
+    }
+    case 'scale-set': {
+      const p = G?.position; if (!p) return; const c = lastBar(); const d = dirOf(p.side);
+      const px = Number(document.getElementById('pa-so-px')?.value); let q = Math.floor(Number(document.getElementById('pa-part-qty')?.value)) || p.scaleOut?.qty || 0;
+      if (!(px > 0)) return scaleErr('Enter the price to sell at.');
+      if ((px - c[4]) * d <= 0) return scaleErr(`A scale-out order sells into strength: it must be ${d > 0 ? 'above' : 'below'} the current price (${nf2.format(c[4])}). To sell now, use Sell at next open.`);
+      if (!(q > 0)) return scaleErr('Enter how many to sell in the Qty box (or press ⅓ / ½).');
+      q = Math.min(q, p.qty);
+      G.position = { ...p, scaleOut: { price: px, qty: q } }; refreshOverlays(); paint(); save(true); return;
+    }
+    case 'scale-cancel': if (G?.position) { G.position = { ...G.position, scaleOut: null }; refreshOverlays(); paint(); save(true); } return;
+    case 'add-size': { const q = document.getElementById('pa-add-qty'); if (G?.position && q) q.value = maxAdd(G.position, lastBar()[4], G.session.risk); return; }
+    case 'add': {
+      const p = G?.position; if (!p) return; const q = Math.floor(Number(document.getElementById('pa-add-qty')?.value));
+      if (p.stop == null) return scaleErr('Set a stop first, so the add has a defined risk.');
+      if (!(q > 0)) return scaleErr('How many to add? Press Max to size it to your budget.');
+      const max = maxAdd(p, lastBar()[4], G.session.risk);
+      if (q > max) return scaleErr(max ? `That would put more than your ₹${nf0.format(G.session.risk)} budget at risk. You can add up to ${nf0.format(max)} — or trail the stop up first to make room.` : `No room to add: the position already risks your ₹${nf0.format(G.session.risk)} budget. Trail the stop up first.`);
+      G.pendingAdd = q; next(); return;
+    }
     case 'cancel-order': if (G?.pending) { G.pending = null; refreshOverlays(); paint(); save(true); } return;
     case 'size': {
       const f = document.getElementById('pa-order'); const c = lastBar(); const stop = Number(f.stop.value);
@@ -656,7 +809,7 @@ function openReview(s, data) {
     <div class="modal-b"><div class="kpis" style="margin-bottom:12px;grid-template-columns:repeat(4,1fr)">
       ${[['Trades', res.length], ['P&L', `<span class="${cls(pnl)}">${money(pnl)}</span>`], ['Total R', `<span class="${cls(tr)}">${rfmt(tr)}</span>`], ['Practice XP', `<span class="gold">${xp > 0 ? '+' : ''}${xp}</span>`]].map(([k, v]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('')}</div>
       <div data-chart-wrap><div class="row" style="margin-bottom:6px">${drawToolbar()}<span class="faint" style="font-size:12px">Shift+click to measure</span></div><div id="pa-review-chart" style="height:440px;position:relative"></div></div>
-      ${res.length ? `<div class="table-wrap" style="margin-top:12px"><table class="tbl"><tbody>${res.map((x) => `<tr><td><span class="side ${x.t.side}">${x.t.side}</span></td><td class="num">${nf0.format(x.t.qty)} @ ${nf2.format(x.t.entryPrice)} → ${nf2.format(x.t.exitPrice)}</td><td class="num muted">${heldOf(x.t) ? `held ${heldLabel(heldOf(x.t).days)}${heldOf(x.t).bars != null && s.interval === 'day' ? ` · ${heldOf(x.t).bars} trading days` : ''}` : ''}</td><td class="faint">${ctx.esc(x.t.exitReason)}</td><td class="r num ${cls(x.pnl)}">${money(x.pnl)}</td><td class="r num ${cls(x.r)}">${rfmt(x.r)}</td><td class="faint" style="white-space:normal;font-size:12px">${x.items.map((i) => `${i.xp > 0 ? '+' : ''}${i.xp} ${ctx.esc(i.label)}`).join(' · ')}${afterLine(x.t, data.candles, s.interval)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty-sm">No trades taken — sometimes the best trade is none.</div>'}
+      ${res.length ? `<div class="table-wrap" style="margin-top:12px"><table class="tbl"><tbody>${res.map((x) => `<tr><td><span class="side ${x.t.side}">${x.t.side}</span></td><td class="num">${nf0.format(x.t.qty)} @ ${nf2.format(avgEntry(x.t))} → ${nf2.format(x.t.exitPrice)}${fillCount(x.t)}${fillList(x.t)}</td><td class="num muted">${heldOf(x.t) ? `held ${heldLabel(heldOf(x.t).days)}${heldOf(x.t).bars != null && s.interval === 'day' ? ` · ${heldOf(x.t).bars} trading days` : ''}` : ''}</td><td class="faint">${ctx.esc(x.t.exitReason)}</td><td class="r num ${cls(x.pnl)}">${money(x.pnl)}</td><td class="r num ${cls(x.r)}">${rfmt(x.r)}</td><td class="faint" style="white-space:normal;font-size:12px">${x.items.map((i) => `${i.xp > 0 ? '+' : ''}${i.xp} ${ctx.esc(i.label)}`).join(' · ')}${afterLine(x.t, data.candles, s.interval)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty-sm">No trades taken — sometimes the best trade is none.</div>'}
     </div></div>`, { dismissable: true });
   // Full chart including what happened after you stopped.
   const C = { text: css('--muted'), border: css('--border'), green: css('--green'), red: css('--red'), accent: css('--accent'), gold: css('--gold') };
@@ -673,11 +826,7 @@ function openReview(s, data) {
   }
   const marks = [];
   if (first) marks.push({ time: toTime(first[0], s.interval), position: 'aboveBar', color: C.text, shape: 'square', text: 'Replay start' });
-  for (const t of s.trades || []) {
-    const long = t.side === 'LONG';
-    if (data.candles[t.entryBar]) marks.push({ time: toTime(data.candles[t.entryBar][0], s.interval), position: long ? 'belowBar' : 'aboveBar', color: C.accent, shape: long ? 'arrowUp' : 'arrowDown', text: `${long ? 'Buy' : 'Short'} ${nf2.format(t.entryPrice)}` });
-    if (data.candles[t.exitBar]) marks.push({ time: toTime(data.candles[t.exitBar][0], s.interval), position: long ? 'aboveBar' : 'belowBar', color: C.gold, shape: 'circle', text: `${t.exitReason} ${nf2.format(t.exitPrice)}` });
-  }
+  for (const t of s.trades || []) marks.push(...fillMarks(t, data.candles, s.interval, C));
   marks.sort((a, b) => (a.time > b.time ? 1 : a.time < b.time ? -1 : 0));
   createSeriesMarkers(ser, marks);
   chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, s.startIndex - 60), to: Math.min(data.candles.length, (s.cursor ?? s.startIndex) + 40) });

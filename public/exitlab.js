@@ -1,5 +1,5 @@
 import { tokenParam } from './js/kiteinst.js';
-import { practiceTabs } from './practice.js';
+import { practiceTabs, tradeResult } from './practice.js';
 // 🧪 Exit Lab — same practice entries, different exits.
 // Every practice trade keeps its entry bar, entry price and initial stop, so we can replay
 // it under other exit rules and see what the stock did after you got out. Everything is
@@ -16,6 +16,10 @@ export function riskPerShare(t) {
   return t?.initialStop != null && t.entryPrice != null && t.entryPrice !== t.initialStop ? Math.abs(t.entryPrice - t.initialStop) : null;
 }
 const rAt = (t, price) => ((price - t.entryPrice) * dirOf(t.side)) / riskPerShare(t);
+// Your real result, including adds and partial sales (R against the original entry's risk).
+const actualR = (t) => (t.exits?.length ? tradeResult(t).r : rAt(t, t.exitPrice));
+// Where you finally got out: the last sale for scaled trades.
+const lastExit = (t) => t.exits?.at(-1)?.price ?? t.exitPrice;
 
 /** EMA of closes, aligned to the candles (null until there are n bars). */
 export function emaValues(cs, n) {
@@ -36,7 +40,7 @@ export function excursion(t, cs) {
     best = Math.max(best, ((d > 0 ? h : l) - t.entryPrice) * d / rps);
     worst = Math.min(worst, ((d > 0 ? l : h) - t.entryPrice) * d / rps);
   }
-  const actual = rAt(t, t.exitPrice);
+  const actual = actualR(t);
   // Capture only means something when you didn't lose: blank for losing trades.
   return { best, worst, actual, capture: best > 0.25 && actual >= 0 ? actual / best : null };
 }
@@ -50,14 +54,15 @@ export function afterExit(t, cs, horizons = [21, 42, 63]) {
   const rps = riskPerShare(t); if (rps == null || t.exitBar == null) return null;
   const d = dirOf(t.side); const x = t.exitBar; const H = Math.max(...horizons);
   const at = {};
-  for (const h of horizons) at[h] = cs[x + h] ? ((cs[x + h][4] - t.exitPrice) * d) / rps : null;
+  const px = lastExit(t);
+  for (const h of horizons) at[h] = cs[x + h] ? ((cs[x + h][4] - px) * d) / rps : null;
   let run = null; let dip = null;
   if (cs[x + 1]) {
     run = 0; dip = 0;
     for (let i = x + 1; i <= Math.min(x + H, cs.length - 1); i++) {
       const [, , h, l] = cs[i];
-      run = Math.max(run, ((d > 0 ? h : l) - t.exitPrice) * d / rps);
-      dip = Math.min(dip, ((d > 0 ? l : h) - t.exitPrice) * d / rps);
+      run = Math.max(run, ((d > 0 ? h : l) - px) * d / rps);
+      dip = Math.min(dip, ((d > 0 ? l : h) - px) * d / rps);
     }
   }
   return { at, run, dip, barsAfter: Math.max(0, cs.length - 1 - x) };
@@ -89,7 +94,7 @@ export function simulate(t, cs, rule, emaCache = {}) {
   const d = dirOf(t.side); const e = t.entryBar; const E = t.entryPrice;
   const R = (px) => ((px - E) * d) / rps;
   const out = (r, i, reason, open = false) => ({ r, bars: Math.max(1, i - e), exitBar: i, reason, open });
-  const actual = () => (t.exitBar != null && t.exitPrice != null ? out(R(t.exitPrice), t.exitBar, t.exitReason || 'Exit') : null);
+  const actual = () => (t.exitBar != null && t.exitPrice != null ? out(actualR(t), t.exitBar, t.exitReason || 'Exit') : null);
   const last = cs.length - 1;
 
   if (rule.id === 'actual') return actual();
