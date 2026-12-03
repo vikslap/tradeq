@@ -13,6 +13,7 @@ import { computeStats } from '../stats.js';
 import { handleDrawClick } from '../drawing.js';
 import { initPractice, pagePractice, mountPractice, practiceAction, practiceKey } from '../practice.js';
 import { initExitLab, pageExitLab, mountExitLab } from '../exitlab.js';
+import { pageFutures, mountFutures } from './futures-ui.js';
 import { $, $$, esc, nf0, fmtDT, MANTRAS, guessSegment } from './util.js';
 import { S, api, reload, loadPortfolio, syncBadge, loadKite, findTrade } from './state.js';
 import { openModal, closeModal, confirmBox, toast } from './ui.js';
@@ -49,17 +50,18 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheet
 export function render() {
   if (!S.state) return;
   const { page } = route();
-  // Paper trading and Exit Lab live under Practice, so its menu item stays lit there too.
-  const navPage = page === 'paper' || page === 'exitlab' ? 'practice' : page;
+  // Paper trading, Exit Lab and Futures live under Practice, so its menu item stays lit there too.
+  const navPage = ['paper', 'exitlab', 'futures'].includes(page) ? 'practice' : page;
   $$('.nav a').forEach((a) => a.classList.toggle('active', a.dataset.route === navPage));
   renderTop();
-  const pages = { dashboard: pageDashboard, journal: pageJournal, insights: pageInsights, review: pageReview, practice: pagePractice, exitlab: pageExitLab, achievements: pageAchievements, size: pageSizer, market: pageMarket, paper: pagePaper, capital: pageCapital, settings: pageSettings };
+  const pages = { dashboard: pageDashboard, journal: pageJournal, insights: pageInsights, review: pageReview, practice: pagePractice, exitlab: pageExitLab, futures: pageFutures, achievements: pageAchievements, size: pageSizer, market: pageMarket, paper: pagePaper, capital: pageCapital, settings: pageSettings };
   $('#main').innerHTML = (pages[page] || pageDashboard)();
   mountEquity();
   if (page === 'dashboard') { mountBreadthLive(); mountReportTile(); }
   announceRiskFree();
   if (page === 'practice') mountPractice();
   if (page === 'exitlab') mountExitLab();
+  if (page === 'futures') mountFutures();
   if (page === 'capital') { mountCapital(); mountWealth(); mountReport(); mountMonthly(); }
   if (page === 'size') mountSizer();
   if (page === 'market') mountMarket();

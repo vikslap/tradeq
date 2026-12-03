@@ -52,7 +52,7 @@ Without Kite, everything works in manual mode.
 - **Close-trade review.** Records exit reason, whether you followed the plan, emotion, lesson and an execution grade. It previews P&L, R and exit XP.
 - **Stop tracking.** Trailing a stop is free. Widening one is recorded and penalised. A "typo fix" checkbox lets you correct the original stop without a penalty.
 - **Dashboard.** Level, XP, discipline score, clean-trade streak, daily quests, KPIs, open positions, equity curve and XP feed.
-- **Menu.** Grouped into Trade (Dashboard, Journal, Weekly review, Position size), Analyse (Insights, Capital, Market), Practice (chart replay, Exit Lab and live paper trading, as three tabs) and Progress (Achievements, Settings).
+- **Menu.** Grouped into Trade (Dashboard, Journal, Weekly review, Position size), Analyse (Insights, Capital, Market), Practice (chart replay, Exit Lab, futures replay and live paper trading, as four tabs) and Progress (Achievements, Settings).
 - **Capital.** A fixed trading base, quarterly profit sweeps to long-term investing, a kill switch, an STCG estimate, and the index-fund comparisons. See [Capital](#-capital-trading-base-sweeps-and-kill-switch).
 - **Insights.** Clean vs rule-breaking trades, the P&L cost of each mistake, R distribution, and P&L by setup, emotion, weekday, exit reason, segment and side. Also a daily P&L heatmap.
 - **Weekly review.** The week's stats, a reflection form and a history of past reviews (+40 XP each).
@@ -108,6 +108,25 @@ A tab in Practice that re-runs every finished practice trade under other exit ru
 - **Fair comparison with adds**: the other rules replay your first buy only, so "Your actual exits" is scored on the first buy too (each sale weighted by how much it sold). Your result with adds is shown alongside, with a note on what pyramiding added or cost. Part sales made before a time limit count in the time-stop rules.
 - If a candle load fails (e.g. Kite busy), it retries twice, then shows *couldn't load* with a **Retry** button, separate from trades skipped for having no stop.
 - With fewer than 50 trades the sample is marked *Small*: pick a rule, then test it on your next trades before switching.
+
+## 📈 Futures replay: is leverage working for you?
+
+A tab in Practice for trading **past futures charts** (Kite's continuous contract, daily candles) the way futures really work. Nothing touches your journal or Zerodha.
+
+- **Pick an underlying**: Nifty, Bank Nifty, stock futures or MCX (Gold Mini, Silver Mini, Crude Mini and more), or **🎲 Surprise me** for a random one and a random date, in blind mode.
+- **Lots and margin**: the lot size comes from Kite's current contract (MCX multipliers are built in), and the margin % from Kite's margin calculator for today, both editable. Today's values are applied to the past.
+- **Sizing help**: the ticket shows the position value as a multiple of your account (leverage), the margin it blocks, what you lose at the stop as % of the account, and how big a move wipes out the margin or the account. **Size to 1% risk** lets the stop decide the lots.
+- **Mark to market daily**: account value, margin blocked, free margin and a leverage gauge; the account value is drawn under the price chart.
+- **Margin calls**: if the account closes below the required margin, you get a margin call. Reduce or exit before the next open, or the broker squares you off there (+ ₹59).
+- **Costs**: Zerodha's futures charges on every fill, plus a monthly rollover (one exit + one entry) while you hold.
+- Orders fill at the next open; stops and targets fill intrabar (at the open on a gap, stop first if a bar hits both). Add and reduce lots any time.
+- **Review**: return on capital vs buy-and-hold of the underlying, max drawdown, and each trade's leverage, the move you caught, and what leverage made of it (% of account, R, worst open loss).
+
+**The scorecard** (across all futures sessions) answers *is leverage working for me?*:
+- **Verdict**: *working*, *edge but leaking*, *hurting*, or *too early* (under 5 trades).
+- **Edge per ₹ of position** after costs. If it's negative, leverage only multiplies the losses.
+- **Same trades, three sizes**: your sizing vs no leverage (1×) vs your risk rule, with each one's worst single trade.
+- **Results by leverage** (under 1×, 1–2×, 2–4×, 4–6×, 6×+), average leverage on winners vs losers, margin calls, forced square-offs, gap losses past 1.2R and trades without a stop.
 
 ## Linked positions (pairs, spreads, hedges)
 
@@ -191,6 +210,7 @@ public/
   drawing.js         trendline / level / ruler tools
   practice.js        🎮 chart replay game
   exitlab.js         🧪 Exit Lab — replays practice trades under other exit rules
+  futures.js         📈 futures replay engine (lots, margin, MTM, margin calls) + leverage scorecard
   js/                the UI, one module per area:
     main.js          routing, render, actions, boot
     state.js         app state, API, Kite status, helpers on state

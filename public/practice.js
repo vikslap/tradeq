@@ -228,8 +228,8 @@ const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v
 const toTime = (ms, iv) => (iv === 'day' ? new Date(ms + 19800000).toISOString().slice(0, 10) : Math.floor(ms / 1000) + 19800);
 const fmtBar = (ms, iv) => new Date(ms).toLocaleString('en-IN', iv === 'day' ? { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' } : { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 
-/** Tabs shared by the Practice pages: chart replay (#/practice), Exit Lab (#/exitlab) and live paper trading (#/paper). */
-export const practiceTabs = (on) => `<nav class="ptabs" aria-label="Practice modes"><a href="#/practice" class="${on === 'replay' ? 'on' : ''}">🎮 Chart replay</a><a href="#/exitlab" class="${on === 'exitlab' ? 'on' : ''}">🧪 Exit Lab</a><a href="#/paper" class="${on === 'paper' ? 'on' : ''}">📝 Live paper trading</a></nav>`;
+/** Tabs shared by the Practice pages: chart replay, Exit Lab, futures replay and live paper trading. */
+export const practiceTabs = (on) => `<nav class="ptabs" aria-label="Practice modes"><a href="#/practice" class="${on === 'replay' ? 'on' : ''}">🎮 Chart replay</a><a href="#/exitlab" class="${on === 'exitlab' ? 'on' : ''}">🧪 Exit Lab</a><a href="#/futures" class="${on === 'futures' ? 'on' : ''}">📈 Futures</a><a href="#/paper" class="${on === 'paper' ? 'on' : ''}">📝 Live paper trading</a></nav>`;
 
 export function pagePractice() {
   const st = ctx.state();

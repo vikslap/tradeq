@@ -1,0 +1,560 @@
+// 📈 Futures replay page (Practice → Futures). The engine is in ../futures.js.
+import { S, api } from './state.js';
+import { $, esc, nf0, nf2 } from './util.js';
+import { toast, confirmBox } from './ui.js';
+import { practiceTabs } from '../practice.js';
+import { listFor } from './kiteinst.js';
+import { currentContract } from '../instruments.js';
+import { addPriceSeries } from '../chartstyle.js';
+import { emaValues } from '../exitlab.js';
+import { maColor } from '../mastyle.js';
+import { createChart, LineSeries, HistogramSeries, LineStyle, CrosshairMode, createSeriesMarkers } from '../vendor/lightweight-charts.mjs';
+import {
+  FUT_CATALOG, catalogOf, defaultMargin, randomFutStart, newAccount, stepFut, closeOut, equityAt, usedMargin, freeMargin, leverageAt,
+  maxLotsByMargin, lotsForRisk, checkEntry, leverageScore, marginFor,
+} from '../futures.js';
+import { avgEntry } from '../practice.js';
+
+// ---------- helpers ----------
+const inr = (v, { sign = false } = {}) => (v == null || !Number.isFinite(v) ? '—' : `${v < 0 ? '−' : sign && v > 0 ? '+' : ''}₹${nf0.format(Math.abs(Math.round(v)))}`);
+const pct = (v, dp = 1, sign = true) => (v == null || !Number.isFinite(v) ? '—' : `${sign && v > 0 ? '+' : ''}${(v * 100).toFixed(dp)}%`);
+const lev = (v) => (v == null || !Number.isFinite(v) ? '—' : `${v.toFixed(1)}×`);
+const rfmt = (v) => (v == null || !Number.isFinite(v) ? '—' : `${v > 0 ? '+' : ''}${v.toFixed(2)}R`);
+const cls = (v) => (v > 0 ? 'pos' : v < 0 ? 'neg' : '');
+const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const toTime = (ms) => new Date(ms + 19800000).toISOString().slice(0, 10);
+const fmtDay = (ms) => new Date(ms).toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' });
+const levTone = (x) => (x >= 6 ? 'neg' : x >= 3 ? 'gold' : 'pos');
+const kite = () => S.kite || {};
+const sessions = () => S.state.futures?.sessions || [];
+const OPTS_KEY = 'tq-fut-setup';
+const loadOpts = () => { try { return JSON.parse(localStorage.getItem(OPTS_KEY) || '{}'); } catch { return {}; } };
+const saveOpts = (o) => { try { localStorage.setItem(OPTS_KEY, JSON.stringify(o)); } catch { /* private mode */ } };
+
+let F = null; // the session being played: { s, data, A, orders, log, chart… }
+
+// ---------- page ----------
+export function pageFutures() {
+  const active = F && F.s.status === 'active';
+  return `<div class="page-h"><div><h1>🎮 Practice</h1><p>Trade past futures charts in lots, with real margin, daily mark-to-market and margin calls — and find out if leverage is working for you.</p></div>
+    ${active ? '<button class="btn" data-fu="end">🏁 End session</button>' : ''}</div>
+  ${practiceTabs('futures')}
+  <div id="fu-root">${active ? gameShell() : `${setupHtml()}<div id="fu-score"></div>${historyHtml()}`}</div>`;
+}
+
+function setupHtml() {
+  const o = { capital: 600000, riskPct: 1, blind: true, ...loadOpts() };
+  const k = kite();
+  return `<section class="card" style="margin-bottom:16px"><header class="card-h"><h3>New futures replay</h3><span class="sub">${k.mock ? 'Demo candles — connect Kite for real data' : k.connected ? "Kite's continuous futures (daily)" : 'Kite needed for real data'}</span></header>
+    <form id="fu-setup" class="stack">
+      <div class="grid-3">
+        <div class="field" style="grid-column:span 2"><label>Underlying</label><div class="input-row"><input class="input" name="name" list="fu-names" placeholder="e.g. NIFTY, RELIANCE, GOLDM, CRUDEOILM" autocomplete="off" value="${esc(o.name || '')}"><button type="button" class="btn" data-fu="surprise">🎲 Surprise me</button></div>
+          <datalist id="fu-names">${FUT_CATALOG.map((c) => `<option value="${c.name}">${esc(c.label)} · ${c.ex}</option>`).join('')}</datalist>
+          <div class="hint" id="fu-inst">Index, stock or MCX future. Surprise picks one and a random date 1–8 years back.</div></div>
+        <div class="field"><label>Start from</label><input class="input" type="date" name="start" max="${new Date(Date.now() - 86400000 * 40).toISOString().slice(0, 10)}"></div>
+      </div>
+      <div class="grid-3">
+        <div class="field"><label>Lot size <span class="faint">(units per lot)</span></label><input class="input num" type="number" name="units" min="1" step="any" value="${o.units || ''}"></div>
+        <div class="field"><label>Margin <span class="faint">(% of position value)</span></label><div class="input-row"><input class="input num" type="number" name="marginPct" min="1" max="99" step="0.1" value="${o.marginPct || ''}"><button type="button" class="btn sm" data-fu="margin" title="Ask Kite's margin calculator for today's NRML margin">Kite</button></div></div>
+        <div class="field"><label>Exchange</label><select class="input" name="exchange"><option>NFO</option><option ${o.exchange === 'MCX' ? 'selected' : ''}>MCX</option></select></div>
+      </div>
+      <div class="grid-3">
+        <div class="field"><label>Paper capital (₹)</label><input class="input num" type="number" name="capital" min="10000" step="1" value="${o.capital}"></div>
+        <div class="field"><label>Risk per trade (% of account)</label><input class="input num" type="number" name="riskPct" min="0.1" max="10" step="0.1" value="${o.riskPct}"></div>
+        <label class="row" style="gap:8px;align-self:end;padding-bottom:8px"><input type="checkbox" name="blind" ${o.blind ? 'checked' : ''}> <span><b>Blind mode</b> <span class="faint">— hide name & dates</span></span></label>
+      </div>
+      <div class="row wrap" style="justify-content:space-between;gap:10px"><span class="faint" style="font-size:12px;max-width:640px">Today's lot size and margin are applied to the past (exchanges change both over time). Monthly rollovers are charged as one exit + one entry. Daily candles only — Kite keeps continuous history for futures on daily data.</span><button class="btn primary" type="submit">▶ Start replay</button></div>
+      <div class="err" id="fu-err"></div>
+    </form></section>`;
+}
+
+function historyHtml() {
+  const list = sessions();
+  if (!list.length) return '<div class="card empty"><div class="big">📈</div><h2>No futures practice yet</h2><p>Start with <b>🎲 Surprise me</b> in blind mode. Size by your stop first, then watch what the leverage does to the account.</p></div>';
+  return `<section class="card"><header class="card-h"><h3>Sessions</h3><span class="sub">${list.length}</span></header><div class="table-wrap"><table class="tbl fu-tbl"><thead><tr><th>Underlying</th><th>Started</th><th class="r">Trades</th><th class="r">Return</th><th class="r">Max drawdown</th><th class="r">Margin calls</th><th></th></tr></thead><tbody>
+    ${list.map((s) => { const a = s.acc || {}; const hidden = s.blind && s.status === 'active'; const ret = a.capital ? ((a.curve?.at(-1)?.[1] ?? a.cash) / a.capital - 1) : null;
+      return `<tr><td data-l="Underlying"><b>${hidden ? '🙈 Mystery' : esc(s.name)}</b> <small class="muted">${hidden ? '' : esc(s.exchange)}</small></td><td data-l="Started" class="faint">${hidden ? '—' : new Date(s.start).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}</td>
+        <td class="r num" data-l="Trades">${(a.trades || []).length}</td><td class="r num ${cls(ret)}" data-l="Return">${pct(ret)}</td><td class="r num neg" data-l="Max DD">${pct(a.maxDD)}</td><td class="r num" data-l="Margin calls">${a.calls || 0}${a.forced ? ` <span class="neg">(${a.forced} forced)</span>` : ''}</td>
+        <td class="r"><button class="btn sm" data-fu="${s.status === 'active' ? 'resume' : 'review'}" data-id="${s.id}">${s.status === 'active' ? '▶ Resume' : 'Review'}</button> <button class="btn sm ghost" data-fu="delete" data-id="${s.id}" title="Delete">🗑</button></td></tr>`; }).join('')}
+    </tbody></table></div></section>`;
+}
+
+// ---------- scorecard ----------
+function scoreHtml() {
+  const done = sessions().filter((s) => (s.acc?.trades || []).length);
+  if (!done.length) return '';
+  const x = leverageScore(done);
+  const tone = { good: 'pos', bad: 'neg', mixed: 'gold', wait: '' }[x.verdict.tone];
+  const icon = { good: '✅', bad: '🚫', mixed: '⚠️', wait: '⏳' }[x.verdict.tone];
+  const row = (label, total, worst, note) => `<tr><td style="white-space:normal"><b>${label}</b><div class="faint" style="font-size:11.5px">${note}</div></td><td class="r num ${cls(total)}" data-l="Total">${inr(total, { sign: true })}</td><td class="r num neg" data-l="Worst trade">${pct(worst)}</td></tr>`;
+  return `<section class="card fu-score" style="margin-bottom:16px"><header class="card-h"><h3>Is leverage working for you?</h3><span class="sub">${x.n} futures trade${x.n === 1 ? '' : 's'} · ${done.length} session${done.length === 1 ? '' : 's'}</span></header>
+    <div class="fu-verdict ${x.verdict.tone}"><b class="${tone}">${icon} ${esc(x.verdict.title)}</b><div>${esc(x.verdict.text)}</div></div>
+    <div class="kpis" style="margin:14px 0">
+      ${[['Edge per ₹ of position', `<span class="${cls(x.edge)}">${pct(x.edge, 2)}</span>`, 'net P&L ÷ position value, after costs'],
+        ['Avg leverage', lev(x.avgLev), `winners ${lev(x.levWin)} · losers ${lev(x.levLoss)}`],
+        ['Win rate', x.winRate == null ? '—' : `${Math.round(x.winRate * 100)}%`, `${x.wins} of ${x.n}`],
+        ['Worst trade', `<span class="neg">${pct(x.worstYours)}</span>`, 'of the account, in one trade'],
+        ['Margin calls', `${x.calls}`, x.forced ? `<span class="neg">${x.forced} squared off</span>` : 'none forced'],
+        ['Max drawdown', `<span class="neg">${pct(x.maxDD)}</span>`, 'worst session, close to close']]
+      .map(([k, v, s]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join('')}
+    </div>
+    <div class="grid-2" style="gap:16px;align-items:start">
+      <div><h4 class="fu-h">Same trades, three sizes</h4><div class="table-wrap"><table class="tbl fu-tbl"><thead><tr><th>Sizing</th><th class="r">Total</th><th class="r" title="Worst single trade as % of the account at entry">Worst trade</th></tr></thead><tbody>
+        ${row('Your sizing', x.yours, x.worstYours, `avg ${lev(x.avgLev)} leverage`)}
+        ${row('No leverage (1×)', x.oneX, x.worstOneX, 'position value = account value')}
+        ${x.rule != null ? row('Your risk rule', x.rule, x.worstRule, 'lots set by the stop so each trade risks your % — leverage is just the result') : ''}
+      </tbody></table></div><div class="faint" style="font-size:12px;margin-top:6px">Same entries, exits and costs per unit; only the size changes. If your sizing earns more than 1× without a much worse worst-trade, leverage is helping.</div></div>
+      <div><h4 class="fu-h">Results by leverage</h4><div class="table-wrap"><table class="tbl fu-tbl"><thead><tr><th>Leverage</th><th class="r">Trades</th><th class="r">Win %</th><th class="r">Avg R</th><th class="r" title="Average P&L as % of the account at entry">Avg % of acct</th><th class="r">Net</th></tr></thead><tbody>
+        ${x.buckets.map((b) => `<tr><td data-l="Leverage"><b>${b.label}</b></td><td class="r num" data-l="Trades">${b.n}</td><td class="r num" data-l="Win %">${b.winRate == null ? '—' : `${Math.round(b.winRate * 100)}%`}</td><td class="r num ${cls(b.avgR)}" data-l="Avg R">${rfmt(b.avgR)}</td><td class="r num ${cls(b.avgPct)}" data-l="Avg %">${pct(b.avgPct)}</td><td class="r num ${cls(b.net)}" data-l="Net">${inr(b.net, { sign: true })}</td></tr>`).join('')}
+      </tbody></table></div><div class="faint" style="font-size:12px;margin-top:6px">Leverage = the largest position value ÷ account value during the trade. Charges paid: ${inr(x.charges)}${x.gross > 0 ? ` (${pct(x.charges / x.gross, 0, false)} of gross profit)` : ''}.${x.n < 20 ? ' <b class="gold">Small sample</b> — treat as a hint.' : ''}</div></div>
+    </div></section>`;
+}
+
+// ---------- game ----------
+function gameShell() {
+  return `<div class="pa-grid">
+    <section class="card" style="padding:12px"><div class="row wrap" style="justify-content:space-between;margin-bottom:8px">
+      <div class="row wrap" style="gap:8px"><b id="fu-title"></b><span class="pill">Daily</span><span class="pill" id="fu-lot"></span></div><span class="muted mono" id="fu-date"></span></div>
+      <div id="fu-call"></div>
+      <div id="fu-chart" style="height:600px"></div>
+      <div class="row wrap" style="margin-top:10px;gap:8px">
+        <button class="btn" data-fu="next" title="Next day — → or Space">▶ Next day <kbd>→</kbd></button>
+        <button class="btn" data-fu="skip" data-n="5" title="5 days — Shift + →. Stops early on a fill or margin call">⏭ +5 days <kbd>⇧→</kbd></button>
+        <button class="btn" data-fu="skip" data-n="20" title="20 days. Stops early on a fill or margin call">⏭ +20 days</button>
+        <span style="flex:1"></span><span class="faint" id="fu-left"></span>
+      </div></section>
+    <aside class="stack">
+      <section class="card" id="fu-account"></section>
+      <section class="card" id="fu-ticket"></section>
+      <section class="card"><header class="card-h"><h3>Activity</h3></header><div id="fu-log" class="fu-log"></div></section>
+    </aside></div>`;
+}
+
+const last = () => F.data.candles[F.cursor];
+const blind = () => F.s.blind && F.s.status === 'active';
+
+function buildChart() {
+  F.chart?.remove();
+  const el = document.getElementById('fu-chart'); if (!el) return;
+  const C = { text: css('--muted'), border: css('--border'), green: css('--green'), red: css('--red'), accent: css('--accent'), gold: css('--gold') };
+  F.C = C;
+  F.chart = createChart(el, {
+    autoSize: true,
+    layout: { background: { color: 'transparent' }, textColor: C.text, fontFamily: "'JetBrains Mono', monospace", fontSize: 11, attributionLogo: true },
+    grid: { vertLines: { color: 'rgba(128,128,128,.08)' }, horzLines: { color: 'rgba(128,128,128,.08)' } },
+    crosshair: { mode: CrosshairMode.Normal },
+    rightPriceScale: { borderColor: C.border, scaleMargins: { top: 0.08, bottom: 0.2 } },
+    timeScale: { borderColor: C.border, visible: !blind(), rightOffset: 8 },
+  });
+  F.series = addPriceSeries(F.chart, C);
+  F.vol = F.chart.addSeries(HistogramSeries, { priceScaleId: 'v', priceFormat: { type: 'volume' }, lastValueVisible: false, priceLineVisible: false });
+  F.chart.priceScale('v').applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
+  F.emas = [20, 50].map((n) => ({ n, v: emaValues(F.data.candles, n), s: F.chart.addSeries(LineSeries, { color: maColor(n), lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }) }));
+  // Account value in its own pane: this is where leverage shows.
+  F.eq = F.chart.addSeries(LineSeries, { color: C.accent, lineWidth: 2, priceLineVisible: false, lastValueVisible: true, title: 'Account', priceFormat: { type: 'price', precision: 0, minMove: 1 } }, 1);
+  const panes = F.chart.panes(); if (panes[1]) panes[1].setHeight(130);
+  F.markers = createSeriesMarkers(F.series, []);
+  F.lines = [];
+  F.eqLine = F.eq.createPriceLine({ price: F.A.capital, color: C.text, lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: false, title: 'start' });
+  setChartData(true);
+}
+
+function setChartData(fit = false) {
+  const cs = F.data.candles; const n = F.cursor + 1;
+  const vis = cs.slice(0, n);
+  F.series.setData(vis.map((c) => ({ time: toTime(c[0]), open: c[1], high: c[2], low: c[3], close: c[4] })));
+  F.vol.setData(vis.map((c) => ({ time: toTime(c[0]), value: c[5] || 0, color: c[4] >= c[1] ? 'rgba(34,197,94,.35)' : 'rgba(239,68,68,.35)' })));
+  for (const e of F.emas) e.s.setData(vis.map((c, i) => (e.v[i] == null ? { time: toTime(c[0]) } : { time: toTime(c[0]), value: e.v[i] })));
+  F.eq.setData((F.A.curve || []).filter(([t]) => t <= cs[F.cursor][0]).map(([t, v]) => ({ time: toTime(t), value: v })));
+  overlays();
+  if (fit) F.chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 120), to: n + 8 });
+}
+
+function overlays() {
+  for (const l of F.lines) F.series.removePriceLine(l);
+  F.lines = [];
+  const p = F.A.pos; const C = F.C;
+  if (p) {
+    const multi = (p.units?.length || 1) > 1;
+    F.lines.push(F.series.createPriceLine({ price: multi ? avgEntry(p) : p.entryPrice, title: multi ? 'AVG' : 'ENTRY', color: C.accent, lineWidth: 2 }));
+    if (p.stop != null) F.lines.push(F.series.createPriceLine({ price: p.stop, title: 'SL', color: C.red, lineStyle: LineStyle.Dashed }));
+    if (p.target != null) F.lines.push(F.series.createPriceLine({ price: p.target, title: 'TGT', color: C.green, lineStyle: LineStyle.Dashed }));
+  }
+  const cs = F.data.candles; const marks = [];
+  const add = (bar, m) => { if (cs[bar] && bar <= F.cursor) marks.push({ time: toTime(cs[bar][0]), ...m }); };
+  for (const t of [...F.A.trades, ...(p ? [p] : [])]) {
+    const long = t.side === 'LONG';
+    (t.units || []).forEach((u, i) => add(u.bar, { position: long ? 'belowBar' : 'aboveBar', color: C.accent, shape: long ? 'arrowUp' : 'arrowDown', text: `${i ? 'Add' : long ? 'Buy' : 'Short'} ${nf0.format(u.qty / F.A.units)}L` }));
+    (t.exits || []).forEach((e) => add(e.bar, { position: long ? 'aboveBar' : 'belowBar', color: /Margin/.test(e.reason) ? C.red : C.gold, shape: 'circle', text: `${e.reason} ${nf0.format(e.qty / F.A.units)}L` }));
+  }
+  for (const l of F.log || []) if (/Margin call/.test(l.text)) add(l.bar, { position: 'aboveBar', color: C.red, shape: 'square', text: '⚠ call' });
+  marks.sort((a, b) => (a.time > b.time ? 1 : a.time < b.time ? -1 : 0));
+  F.markers.setMarkers(marks);
+}
+
+function paint() {
+  const c = last(); const A = F.A; const px = c[4];
+  document.getElementById('fu-title').textContent = blind() ? '🙈 Mystery future' : `${F.s.name} FUT · ${F.s.exchange}`;
+  document.getElementById('fu-date').textContent = blind() ? (F.cursor < F.s.startIndex ? 'Before day 1' : `Day ${F.cursor - F.s.startIndex + 1}`) : fmtDay(c[0]);
+  document.getElementById('fu-lot').textContent = `1 lot = ${nf0.format(A.units)} units · margin ${(A.marginPct * 100).toFixed(1)}%`;
+  document.getElementById('fu-left').textContent = `${F.data.candles.length - 1 - F.cursor} days left`;
+  const eq = equityAt(A, px); const used = usedMargin(A, px); const L = leverageAt(A, px);
+  const ret = eq / A.capital - 1; const dd = A.peak > 0 ? eq / A.peak - 1 : 0;
+  const gauge = Math.min(100, (Math.min(L, 10) / 10) * 100);
+  document.getElementById('fu-account').innerHTML = `<header class="card-h" style="margin-bottom:8px"><h3>Account</h3><b class="mono ${cls(ret)}">${pct(ret)}</b></header>
+    <div class="fu-stat"><span>Account value</span><b class="mono">${inr(eq)}</b></div>
+    <div class="fu-stat"><span>Margin blocked</span><b class="mono">${inr(used)}</b></div>
+    <div class="fu-stat"><span>Free margin</span><b class="mono ${freeMargin(A, px) < 0 ? 'neg' : ''}">${inr(freeMargin(A, px))}</b></div>
+    <div class="fu-stat"><span>Leverage now</span><b class="mono ${levTone(L)}">${A.pos ? lev(L) : '—'}</b></div>
+    <div class="fu-gauge" title="Position value ÷ account value (bar fills at 10×)"><i style="width:${gauge}%" class="${levTone(L)}"></i></div>
+    <div class="fu-stat"><span>From peak</span><b class="mono ${dd < 0 ? 'neg' : ''}">${pct(dd)}</b></div>
+    <div class="fu-stat"><span>Charges paid</span><b class="mono">${inr(A.charges)}</b></div>`;
+  document.getElementById('fu-call').innerHTML = A.marginCall ? `<div class="fu-call">⚠️ <b>Margin call</b> — short by <b>${inr(A.marginCall.short)}</b>. Reduce lots (or exit) before the next open, or the broker squares you off there and charges ₹59.</div>` : '';
+  document.getElementById('fu-ticket').innerHTML = A.pos ? positionHtml(px) : ticketHtml(px);
+  bindTicket();
+  document.getElementById('fu-log').innerHTML = (F.log || []).slice(-40).reverse().map((l) => `<div class="fu-ev ${l.kind}"><span class="faint mono">${blind() ? `D${l.bar - F.s.startIndex + 1}` : new Date(F.data.candles[l.bar]?.[0] || 0).toLocaleDateString('en-IN', { day: '2-digit', month: 'short' })}</span> ${esc(l.text)}${l.pnl != null ? ` <b class="${cls(l.pnl)} mono">${inr(l.pnl, { sign: true })}</b>` : ''}</div>`).join('') || '<div class="empty-sm">Nothing yet. Plan a trade, then step forward.</div>';
+}
+
+const pendingLine = () => {
+  const o = F.orders || {}; const bits = [];
+  if (o.entry) bits.push(`${o.entry.side === 'LONG' ? 'Buy' : 'Sell short'} ${o.entry.lots} lot${o.entry.lots > 1 ? 's' : ''}`);
+  if (o.addLots) bits.push(`add ${o.addLots} lot${o.addLots > 1 ? 's' : ''}`);
+  if (o.reduceLots) bits.push(`reduce ${o.reduceLots} lot${o.reduceLots > 1 ? 's' : ''}`);
+  if (o.exitAll) bits.push('exit all');
+  return bits.length ? `<div class="fu-pending">⏳ At the next open: <b>${bits.join(', ')}</b> <button type="button" class="btn sm ghost" data-fu="cancel">Cancel</button></div>` : '';
+};
+
+function ticketHtml(px) {
+  const A = F.A; const o = F.draft || { side: 'LONG' };
+  return `<header class="card-h" style="margin-bottom:10px"><h3>New trade</h3><span class="sub">fills at the next open</span></header>
+    ${pendingLine()}
+    <form id="fu-order" class="stack" style="gap:10px">
+      <div class="seg"><label><input type="radio" name="side" value="LONG" ${o.side !== 'SHORT' ? 'checked' : ''}><span>Buy</span></label><label><input type="radio" name="side" value="SHORT" ${o.side === 'SHORT' ? 'checked' : ''}><span>Sell short</span></label></div>
+      <div class="grid-2"><div class="field"><label>Stop</label><input class="input num" name="stop" type="number" step="any" value="${o.stop ?? ''}" placeholder="price"></div><div class="field"><label>Target <span class="faint">(optional)</span></label><input class="input num" name="target" type="number" step="any" value="${o.target ?? ''}"></div></div>
+      <div class="field"><label>Lots</label><div class="input-row"><input class="input num" name="lots" type="number" min="1" step="1" value="${o.lots ?? ''}"><button type="button" class="btn sm" data-fu="size-risk">Size to ${A.riskPct}% risk</button></div></div>
+      <div id="fu-preview" class="fu-preview"></div>
+      <button class="btn primary" type="submit">Place at next open</button>
+      <div class="err" id="fu-oerr"></div>
+    </form>`;
+}
+
+function previewHtml(px) {
+  const A = F.A; const o = F.draft || {};
+  const lots = Number(o.lots) || 0; const stop = Number(o.stop) || null;
+  const byRisk = lotsForRisk(A, px, stop); const byMargin = maxLotsByMargin(A, px);
+  const lines = [`Max by margin: <b>${byMargin}</b> lot${byMargin === 1 ? '' : 's'}${stop ? ` · by ${A.riskPct}% risk: <b>${byRisk}</b>` : ' · add a stop to size by risk'}`];
+  if (lots > 0) {
+    const q = lots * A.units; const val = q * px; const eq = equityAt(A, px);
+    const risk = stop ? Math.abs(px - stop) * q : null;
+    lines.push(`Position value <b>${inr(val)}</b> = <b class="${levTone(val / eq)}">${lev(val / eq)}</b> your account · margin ${inr(marginFor(A, q, px))}`);
+    lines.push(risk != null ? `At the stop you lose about <b class="neg">${inr(risk)}</b> = <b class="${risk / eq > A.riskPct / 100 * 1.05 ? 'neg' : ''}">${pct(risk / eq, 2, false)}</b> of the account${risk / eq > (A.riskPct / 100) * 1.05 ? ` — over your ${A.riskPct}% rule` : ''}` : '<span class="gold">No stop: a gap can take far more than you planned.</span>');
+    const move = A.marginPct; lines.push(`A ${(move * 100).toFixed(0)}% move against you wipes out the margin; a ${(eq / val * 100).toFixed(1)}% move wipes out the account.`);
+  }
+  return lines.map((l) => `<div>${l}</div>`).join('');
+}
+
+function positionHtml(px) {
+  const A = F.A; const p = A.pos; const d = p.side === 'SHORT' ? -1 : 1;
+  const avg = avgEntry(p); const open = (px - avg) * d * p.qty;
+  const lotsNow = p.qty / A.units; const eq = equityAt(A, px);
+  const first = p.units?.[0] || p; const risk0 = p.initialStop != null ? Math.abs(first.price - p.initialStop) * first.qty : null;
+  const booked = (p.exits || []).reduce((a, e) => a + (e.pnl || 0), 0);
+  const atStop = p.stop != null ? (p.stop - avg) * d * p.qty : null;
+  const room = maxLotsByMargin(A, px);
+  return `<header class="card-h" style="margin-bottom:8px"><h3><span class="side ${p.side}">${p.side}</span> ${nf0.format(lotsNow)} lot${lotsNow === 1 ? '' : 's'} @ ${nf2.format(avg)}</h3><b class="mono ${cls(open + booked)}" title="Open + booked, before charges">${risk0 ? rfmt((open + booked) / risk0) : inr(open + booked, { sign: true })}</b></header>
+    <div class="fu-stat"><span>Open P&L</span><b class="mono ${cls(open)}">${inr(open, { sign: true })} <small class="faint">(${pct(open / p.eq0)} of acct)</small></b></div>
+    ${booked ? `<div class="fu-stat"><span>Booked</span><b class="mono ${cls(booked)}">${inr(booked, { sign: true })}</b></div>` : ''}
+    <div class="fu-stat"><span>Position value</span><b class="mono">${inr(p.qty * px)} · <span class="${levTone(p.qty * px / eq)}">${lev(p.qty * px / eq)}</span></b></div>
+    <div class="fu-stat"><span>If the stop is hit</span><b class="mono ${cls(atStop)}">${atStop == null ? '<span class="gold">no stop</span>' : `${inr(atStop, { sign: true })} (${pct(atStop / eq)})`}</b></div>
+    ${pendingLine()}
+    <form id="fu-stops" class="stack" style="gap:8px;margin-top:10px">
+      <div class="grid-2"><div class="field"><label>Stop</label><input class="input num" name="stop" type="number" step="any" value="${p.stop ?? ''}"></div><div class="field"><label>Target</label><input class="input num" name="target" type="number" step="any" value="${p.target ?? ''}"></div></div>
+      <div class="row wrap" style="gap:8px"><button class="btn" type="submit">Update stop / target</button><button class="btn danger" type="button" data-fu="exit">Exit all at next open</button></div>
+    </form>
+    <div class="stack fu-sub"><b>➖ Reduce</b><div class="input-row"><input class="input num" id="fu-red" type="number" min="1" max="${lotsNow}" step="1" placeholder="Lots"><button type="button" class="btn sm" data-fu="reduce">Reduce at next open</button></div>
+      ${A.marginCall ? `<div class="faint" style="font-size:12px">To clear the call, cut at least <b>${Math.max(1, Math.ceil((A.marginCall.short / A.marginPct) / (A.units * px) * 1.02))}</b> lot(s) (estimate).</div>` : ''}</div>
+    <div class="stack fu-sub"><b>➕ Add</b><div class="input-row"><input class="input num" id="fu-add" type="number" min="1" step="1" placeholder="Lots"><button type="button" class="btn sm" data-fu="add">Add at next open</button></div>
+      <div class="faint" style="font-size:12px">Free margin allows up to <b>${room}</b> more. ${(px - avg) * d < 0 ? '<span class="neg">This trade is losing — adding raises leverage on a loser.</span>' : ''}</div></div>
+    <div class="err" id="fu-perr"></div>`;
+}
+
+function readDraft() {
+  const f = document.getElementById('fu-order'); if (!f) return;
+  const n = (k) => (f[k].value === '' ? null : Number(f[k].value));
+  F.draft = { side: f.side.value, stop: n('stop'), target: n('target'), lots: n('lots') };
+}
+
+function bindTicket() {
+  const f = document.getElementById('fu-order');
+  if (f) {
+    const pv = () => { readDraft(); const el = document.getElementById('fu-preview'); if (el) el.innerHTML = previewHtml(last()[4]); };
+    f.addEventListener('input', pv); pv();
+    f.addEventListener('submit', (e) => {
+      e.preventDefault(); readDraft();
+      const o = F.draft; const err = checkEntry(F.A, { side: o.side, lots: o.lots, stop: o.stop, target: o.target }, last()[4]);
+      if (err) { document.getElementById('fu-oerr').textContent = err; return; }
+      F.orders = { entry: { side: o.side, lots: o.lots, stop: o.stop, target: o.target } };
+      F.draft = null; paint(); save();
+    });
+  }
+  const g = document.getElementById('fu-stops');
+  if (g) g.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const p = F.A.pos; const d = p.side === 'SHORT' ? -1 : 1; const px = last()[4];
+    const stop = g.stop.value === '' ? null : Number(g.stop.value); const target = g.target.value === '' ? null : Number(g.target.value);
+    const err = document.getElementById('fu-perr');
+    if (stop != null && (stop - px) * d >= 0) { err.textContent = `The stop must be ${d > 0 ? 'below' : 'above'} the price (${nf2.format(px)}). To get out, use Exit.`; return; }
+    if (target != null && (target - px) * d <= 0) { err.textContent = `The target must be ${d > 0 ? 'above' : 'below'} the price.`; return; }
+    F.A = { ...F.A, pos: { ...p, stop, target, initialStop: p.initialStop ?? stop } };
+    overlays(); paint(); save(); toast('Stop / target updated');
+  });
+}
+
+// ---------- stepping ----------
+function stepOnce() {
+  if (F.cursor + 1 >= F.data.candles.length) { finish(); return false; }
+  const i = F.cursor + 1;
+  const r = stepFut(F.A, F.data.candles[i], i, F.orders || {});
+  F.A = r.A; F.orders = {}; F.cursor = i;
+  for (const e of r.events) F.log.push({ bar: i, ...e });
+  F.log = F.log.slice(-300);
+  for (const e of r.events) if (e.kind === 'bad' || e.kind === 'exit') toast(`<div class="t-h">${esc(e.text)}</div>${e.pnl != null ? `<div class="mono ${cls(e.pnl)}">${inr(e.pnl, { sign: true })}</div>` : ''}`, e.kind === 'bad' ? 'err' : '');
+  return r.events.some((e) => e.kind === 'bad' || e.kind === 'exit' || /Bought|Sold short/.test(e.text));
+}
+
+function step(n = 1) {
+  if (!F || F.s.status !== 'active') return;
+  for (let k = 0; k < n; k++) { const stop = stepOnce(); if (!F || F.s.status !== 'active') return; if (stop) break; }
+  setChartData(); paint(); save();
+}
+
+let saveT = null;
+function save(now = false) {
+  clearTimeout(saveT);
+  const go = async () => {
+    if (!F) return;
+    try {
+      const s = await api(`/api/futures/sessions/${F.s.id}`, { method: 'PUT', body: { acc: F.A, cursor: F.cursor, orders: F.orders, log: F.log, ...(F.s.status === 'done' ? { status: 'done' } : {}) } });
+      const list = sessions(); const k = list.findIndex((x) => x.id === s.id); if (k >= 0) list[k] = s;
+    } catch (e) { toast(esc(e.message), 'err'); }
+  };
+  if (now) return go();
+  saveT = setTimeout(go, 600);
+}
+
+async function finish() {
+  if (!F) return;
+  const c = last();
+  F.A = closeOut(F.A, c, F.cursor);
+  F.s.status = 'done';
+  await save(true);
+  const s = sessions().find((x) => x.id === F.s.id);
+  const data = F.data; F.chart?.remove(); F = null;
+  rerender();
+  if (s) openReview(s, data);
+}
+
+function rerender() {
+  const main = document.getElementById('main'); if (!main || !document.getElementById('fu-root')) return;
+  main.innerHTML = pageFutures();
+  mountFutures();
+}
+
+// ---------- loading ----------
+async function tokenFor(exchange, name) {
+  // Hosted: the browser has Kite's instrument list. Local server / demo: the server resolves it.
+  if (!kite().clientSearch || kite().mock) return { token: null, contract: null };
+  const list = await listFor(exchange);
+  const c = currentContract(list, name, new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10));
+  if (!c) throw new Error(`No ${exchange} future for ${name} in Kite's list today`);
+  return { token: c.k, contract: c };
+}
+async function loadCandles(s) {
+  const { token } = await tokenFor(s.exchange, s.name);
+  const qs = new URLSearchParams({ exchange: s.exchange, name: s.name, start: s.start, fwd: s.fwd || 400 });
+  if (token) qs.set('token', token);
+  return api(`/api/futures/candles?${qs}`);
+}
+
+async function startSession(b) {
+  const data = await loadCandles({ ...b, fwd: 400 });
+  if (data.startIndex < 30) throw new Error('Not enough history before that date. Try a later date.');
+  if (data.candles.length - data.startIndex < 20) throw new Error('Not enough data after that date. Pick an earlier start.');
+  const A = newAccount({ capital: b.capital, riskPct: b.riskPct, units: b.units, marginPct: b.marginPct, exchange: b.exchange });
+  const s = await api('/api/futures/sessions', { method: 'POST', body: { ...b, fwd: data.fwd, startIndex: data.startIndex, cursor: data.startIndex - 1, acc: A } });
+  S.state.futures = S.state.futures || { sessions: [] };
+  S.state.futures.sessions.unshift(s);
+  F = { s, data, A, cursor: s.cursor, orders: {}, log: [] };
+  rerender();
+}
+
+async function resume(id, review = false) {
+  const s = sessions().find((x) => x.id === id); if (!s) return;
+  try {
+    const data = await loadCandles(s);
+    if (review) return openReview(s, data);
+    F = { s, data, A: s.acc, cursor: s.cursor ?? s.startIndex - 1, orders: s.orders || {}, log: s.log || [] };
+    rerender();
+  } catch (e) { toast(esc(e.message), 'err'); }
+}
+
+// ---------- review ----------
+function openReview(s, data) {
+  const A = s.acc; const cs = data.candles;
+  const endEq = A.curve?.at(-1)?.[1] ?? A.cash; const ret = endEq / A.capital - 1;
+  const a = cs[s.startIndex]; const z = cs[Math.min(cs.length - 1, s.cursor ?? cs.length - 1)];
+  const hold = a && z ? z[4] / a[1] - 1 : null;
+  const root = document.getElementById('fu-root'); if (!root) return;
+  root.innerHTML = `<section class="card" style="margin-bottom:16px"><header class="card-h"><h3>Review: ${esc(s.name)} FUT · ${esc(s.exchange)}</h3><span class="sub">${a ? fmtDay(a[0]) : ''} → ${z ? fmtDay(z[0]) : ''}</span><button class="btn sm" data-fu="back">← Back</button></header>
+    <div class="kpis" style="margin-bottom:14px">${[['Return on capital', `<span class="${cls(ret)}">${pct(ret)}</span>`, `${inr(A.capital)} → ${inr(endEq)}`], ['Max drawdown', `<span class="neg">${pct(A.maxDD)}</span>`, 'close to close'],
+      ['Underlying', `<span class="${cls(hold)}">${pct(hold)}</span>`, 'buy & hold, no leverage'], ['Trades', (A.trades || []).length, `${A.calls || 0} margin call${A.calls === 1 ? '' : 's'}${A.forced ? `, ${A.forced} forced` : ''}`], ['Charges', inr(A.charges), 'incl. rollovers']]
+      .map(([k, v, x]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${x}</div></div>`).join('')}</div>
+    <div id="fu-rchart" style="height:520px"></div>
+    ${(A.trades || []).length ? `<div class="table-wrap" style="margin-top:12px"><table class="tbl fu-tbl"><thead><tr><th>Side</th><th>Lots</th><th>Entry → exit</th><th>Exit</th><th class="r">Leverage</th><th class="r">Underlying</th><th class="r">Net</th><th class="r">% of acct</th><th class="r">R</th><th class="r" title="Worst open loss while you held, as % of the account at entry">Worst open</th></tr></thead><tbody>
+      ${A.trades.map((t) => `<tr><td data-l="Side"><span class="side ${t.side}">${t.side}</span></td><td class="num" data-l="Lots">${nf0.format(t.lots)}${t.units?.length > 1 ? ` <small class="faint">(${t.units.length - 1} add${t.units.length > 2 ? 's' : ''})</small>` : ''}</td><td class="num" data-l="Prices">${nf2.format(t.entryPrice)} → ${nf2.format(t.exitPrice)}</td><td class="faint" data-l="Exit">${esc(t.exitReason)}${t.calls ? ` · ⚠${t.calls}` : ''}${t.rolls ? ` · 🔁${t.rolls}` : ''}</td>
+        <td class="r num ${levTone(t.peakLev)}" data-l="Leverage">${lev(t.peakLev)}</td><td class="r num ${cls(t.move)}" data-l="Underlying">${pct(t.move, 2)}</td><td class="r num ${cls(t.net)}" data-l="Net">${inr(t.net, { sign: true })}</td><td class="r num ${cls(t.net)}" data-l="% of acct">${pct(t.net / t.eq0)}</td><td class="r num ${cls(t.r)}" data-l="R">${rfmt(t.r)}</td><td class="r num neg" data-l="Worst open">${pct(t.worstPct)}</td></tr>`).join('')}
+    </tbody></table></div><div class="faint" style="font-size:12px;margin-top:6px">Underlying = the price move you caught on the first lot; % of acct = what leverage made of it.</div>` : '<div class="empty-sm" style="margin-top:12px">No trades taken.</div>'}
+  </section>`;
+  const C = { text: css('--muted'), border: css('--border'), green: css('--green'), red: css('--red'), accent: css('--accent'), gold: css('--gold') };
+  const ch = createChart(document.getElementById('fu-rchart'), { autoSize: true, layout: { background: { color: 'transparent' }, textColor: C.text, fontSize: 11, attributionLogo: true }, grid: { vertLines: { visible: false }, horzLines: { color: 'rgba(128,128,128,.08)' } }, timeScale: { borderColor: C.border }, rightPriceScale: { borderColor: C.border } });
+  const ser = addPriceSeries(ch, C);
+  ser.setData(cs.map((c) => ({ time: toTime(c[0]), open: c[1], high: c[2], low: c[3], close: c[4] })));
+  const eqS = ch.addSeries(LineSeries, { color: C.accent, lineWidth: 2, priceLineVisible: false, title: 'Account', priceFormat: { type: 'price', precision: 0, minMove: 1 } }, 1);
+  eqS.setData((A.curve || []).map(([t, v]) => ({ time: toTime(t), value: v })));
+  const panes = ch.panes(); if (panes[1]) panes[1].setHeight(130);
+  const marks = [];
+  for (const t of A.trades || []) {
+    const long = t.side === 'LONG';
+    (t.units || []).forEach((u, i) => cs[u.bar] && marks.push({ time: toTime(cs[u.bar][0]), position: long ? 'belowBar' : 'aboveBar', color: C.accent, shape: long ? 'arrowUp' : 'arrowDown', text: `${i ? 'Add' : long ? 'Buy' : 'Short'} ${nf0.format(u.qty / A.units)}L` }));
+    (t.exits || []).forEach((e) => cs[e.bar] && marks.push({ time: toTime(cs[e.bar][0]), position: long ? 'aboveBar' : 'belowBar', color: /Margin/.test(e.reason) ? C.red : C.gold, shape: 'circle', text: e.reason }));
+  }
+  marks.sort((p, q) => (p.time > q.time ? 1 : p.time < q.time ? -1 : 0));
+  createSeriesMarkers(ser, marks);
+  ch.timeScale().setVisibleLogicalRange({ from: Math.max(0, s.startIndex - 40), to: Math.min(cs.length, (s.cursor ?? cs.length) + 20) });
+  root.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+// ---------- setup ----------
+let names = null;
+async function loadNames() {
+  if (names || !kite().connected || kite().mock || !kite().clientSearch) return;
+  try {
+    const out = new Map();
+    for (const ex of ['NFO', 'MCX']) for (const i of await listFor(ex)) if (i.t === 'FUT' && i.n && !out.has(`${ex}:${i.n}`)) out.set(`${ex}:${i.n}`, { name: i.n, ex });
+    names = [...out.values()];
+    const dl = document.getElementById('fu-names');
+    if (dl) dl.innerHTML += names.filter((x) => !catalogOf(x.name, x.ex)).map((x) => `<option value="${esc(x.name)}">${x.ex}</option>`).join('');
+  } catch { /* the catalogue still works */ }
+}
+
+async function fillInstrument(form, { quiet = false } = {}) {
+  const name = form.name.value.trim().toUpperCase(); if (!name) return;
+  const cat = catalogOf(name) || null;
+  const ex = cat?.ex || names?.find((x) => x.name === name)?.ex || form.exchange.value;
+  form.exchange.value = ex;
+  let units = cat?.units ?? null; let symbol = null;
+  const hint = document.getElementById('fu-inst');
+  try {
+    const { contract } = await tokenFor(ex, name);
+    if (contract) { symbol = contract.s; if (ex !== 'MCX' && contract.l > 0) units = contract.l; }
+  } catch (e) { if (!quiet && hint) hint.textContent = e.message; }
+  if (units) form.units.value = units;
+  if (!form.marginPct.value || !quiet) form.marginPct.value = (defaultMargin(name, ex) * 100).toFixed(1);
+  if (hint) hint.innerHTML = `${esc(cat?.label || name)} · ${ex}${cat?.quote ? ` · priced ${cat.quote}` : ''}${symbol ? ` · current contract <b>${esc(symbol)}</b>` : ''}${ex === 'MCX' && !cat ? ' · <span class="gold">enter the units per lot (MCX quotes per 10 g / kg / barrel)</span>' : ''}`;
+  if (symbol && kite().connected && !kite().mock) kiteMargin(form, symbol, ex);
+}
+
+async function kiteMargin(form, symbol, ex) {
+  const units = Number(form.units.value) || 1;
+  try {
+    const m = await api(`/api/futures/margin?${new URLSearchParams({ exchange: ex, symbol, units })}`);
+    form.marginPct.value = (m.pct * 100).toFixed(1);
+    const hint = document.getElementById('fu-inst'); if (hint) hint.innerHTML += ` · Kite margin today <b>${inr(m.margin)}</b> per lot (${(m.pct * 100).toFixed(1)}%)`;
+  } catch { /* keep the estimate */ }
+}
+
+function bindSetup(form) {
+  let t = null;
+  form.name.addEventListener('change', () => { clearTimeout(t); t = setTimeout(() => fillInstrument(form), 50); });
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const err = document.getElementById('fu-err'); err.textContent = '';
+    const fd = new FormData(form);
+    const name = String(fd.get('name') || '').trim().toUpperCase();
+    const b = { name, exchange: fd.get('exchange'), label: catalogOf(name)?.label || name, units: Number(fd.get('units')), marginPct: Number(fd.get('marginPct')) / 100, capital: Number(fd.get('capital')) || 600000, riskPct: Number(fd.get('riskPct')) || 1, blind: fd.get('blind') === 'on' };
+    b.start = fd.get('start') ? new Date(`${fd.get('start')}T09:15:00+05:30`).toISOString() : randomFutStart();
+    if (!name) { err.textContent = 'Pick an underlying (or 🎲 Surprise me).'; return; }
+    if (!(b.units > 0)) { err.textContent = 'Enter the lot size (units per lot).'; return; }
+    if (!(b.marginPct > 0 && b.marginPct < 1)) { err.textContent = 'Margin should be between 1% and 99%.'; return; }
+    saveOpts({ name, exchange: b.exchange, units: b.units, marginPct: (b.marginPct * 100).toFixed(1), capital: b.capital, riskPct: b.riskPct, blind: b.blind });
+    const btn = form.querySelector('[type=submit]'); btn.disabled = true; btn.textContent = 'Loading…';
+    try { await startSession(b); } catch (x) { err.textContent = x.message; btn.disabled = false; btn.textContent = '▶ Start replay'; }
+  });
+}
+
+// ---------- mount & actions ----------
+let bound = false;
+export function mountFutures() {
+  const root = document.getElementById('fu-root'); if (!root) return;
+  if (!bound) { bound = true; document.addEventListener('click', onClick); document.addEventListener('keydown', onKey); }
+  const form = document.getElementById('fu-setup');
+  if (form) { bindSetup(form); loadNames(); if (form.name.value && !form.units.value) fillInstrument(form, { quiet: true }); }
+  const sc = document.getElementById('fu-score'); if (sc) sc.innerHTML = scoreHtml();
+  if (F && F.s.status === 'active' && document.getElementById('fu-chart')) { buildChart(); paint(); }
+}
+
+async function onClick(e) {
+  const el = e.target.closest('[data-fu]'); if (!el || !document.getElementById('fu-root')) return;
+  e.preventDefault();
+  const act = el.dataset.fu; const form = document.getElementById('fu-setup');
+  switch (act) {
+    case 'surprise': {
+      const pool = FUT_CATALOG.filter((c) => c.ex === 'NFO' || !kite().mock);
+      const c = pool[Math.floor(Math.random() * pool.length)];
+      form.name.value = c.name; form.exchange.value = c.ex; form.start.value = ''; form.blind.checked = true; form.marginPct.value = '';
+      await fillInstrument(form, { quiet: true });
+      form.requestSubmit(); return;
+    }
+    case 'margin': { const n = form.name.value.trim().toUpperCase(); if (!n) return; form.marginPct.value = ''; await fillInstrument(form); return; }
+    case 'next': return step(1);
+    case 'skip': return step(Number(el.dataset.n) || 5);
+    case 'end': if (F && await confirmBox('End this session?', 'Any open position is closed at the last close and the session moves to review.', 'End session')) finish(); return;
+    case 'resume': return resume(el.dataset.id);
+    case 'review': return resume(el.dataset.id, true);
+    case 'back': return rerender();
+    case 'delete': {
+      if (!await confirmBox('Delete this session?', 'Its trades leave the leverage scorecard too.', 'Delete')) return;
+      await api(`/api/futures/sessions/${el.dataset.id}`, { method: 'DELETE' });
+      S.state.futures.sessions = sessions().filter((x) => x.id !== el.dataset.id);
+      if (F?.s.id === el.dataset.id) F = null;
+      return rerender();
+    }
+    case 'size-risk': {
+      readDraft(); const o = F.draft; const px = last()[4];
+      if (!(o.stop > 0)) { document.getElementById('fu-oerr').textContent = 'Set a stop first — the stop decides the lots.'; return; }
+      const n = lotsForRisk(F.A, px, o.stop);
+      F.draft = { ...o, lots: Math.min(n, maxLotsByMargin(F.A, px)) || null };
+      paint();
+      if (!n) document.getElementById('fu-oerr').textContent = `Even 1 lot risks more than ${F.A.riskPct}% with that stop. Use a closer stop, a mini contract, or skip the trade.`;
+      return;
+    }
+    case 'cancel': F.orders = {}; paint(); save(); return;
+    case 'exit': F.orders = { exitAll: true }; paint(); save(); return;
+    case 'reduce': case 'add': {
+      const v = Math.floor(Number(document.getElementById(act === 'reduce' ? 'fu-red' : 'fu-add')?.value));
+      const lotsNow = F.A.pos.qty / F.A.units; const err = document.getElementById('fu-perr');
+      if (!(v > 0)) { err.textContent = 'How many lots?'; return; }
+      if (act === 'reduce' && v > lotsNow) { err.textContent = `You hold ${lotsNow} lot${lotsNow === 1 ? '' : 's'}.`; return; }
+      if (act === 'add' && v > maxLotsByMargin(F.A, last()[4])) { err.textContent = `Free margin allows ${maxLotsByMargin(F.A, last()[4])} more.`; return; }
+      F.orders = act === 'reduce' ? { ...F.orders, reduceLots: v, addLots: 0 } : { ...F.orders, addLots: v, reduceLots: 0 };
+      paint(); save(); return;
+    }
+    default:
+  }
+}
+
+function onKey(e) {
+  if (!F || F.s.status !== 'active' || !document.getElementById('fu-chart')) return;
+  if (e.target.closest('input, textarea, select') || document.getElementById('modal-root')?.innerHTML) return;
+  if (e.key === 'ArrowRight' || e.key === ' ') { e.preventDefault(); step(e.shiftKey ? 5 : 1); }
+}
