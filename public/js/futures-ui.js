@@ -12,7 +12,7 @@ import { attachDrawings, drawToolbar } from '../drawing.js';
 import { createChart, LineSeries, HistogramSeries, LineStyle, CrosshairMode, createSeriesMarkers } from '../vendor/lightweight-charts.mjs';
 import {
   FUT_CATALOG, catalogOf, defaultMargin, randomFutStart, newAccount, stepFut, closeOut, equityAt, usedMargin, freeMargin, leverageAt,
-  maxLotsByMargin, lotsForRisk, checkEntry, leverageScore, marginFor,
+  maxLotsByMargin, lotsForRisk, checkEntry, leverageScore, marginFor, plannedPrice,
 } from '../futures.js';
 import { avgEntry } from '../practice.js';
 
@@ -184,6 +184,12 @@ function overlays() {
     if (p.stop != null) F.lines.push(F.series.createPriceLine({ price: p.stop, title: 'SL', color: C.red, lineStyle: LineStyle.Dashed }));
     if (p.target != null) F.lines.push(F.series.createPriceLine({ price: p.target, title: 'TGT', color: C.green, lineStyle: LineStyle.Dashed }));
   }
+  const w = F.orders?.entry;
+  if (!p && w && w.type && w.type !== 'MARKET') {
+    F.lines.push(F.series.createPriceLine({ price: w.price, title: `${w.side === 'LONG' ? 'BUY' : 'SELL'} ${w.type}`, color: C.accent, lineStyle: LineStyle.Dotted, lineWidth: 2 }));
+    if (w.stop != null) F.lines.push(F.series.createPriceLine({ price: w.stop, title: 'SL', color: C.red, lineStyle: LineStyle.Dotted }));
+    if (w.target != null) F.lines.push(F.series.createPriceLine({ price: w.target, title: 'TGT', color: C.green, lineStyle: LineStyle.Dotted }));
+  }
   const cs = F.data.candles; const marks = [];
   const add = (bar, m) => { if (cs[bar] && bar <= F.cursor) marks.push({ time: toTime(cs[bar][0]), ...m }); };
   for (const t of [...F.A.trades, ...(p ? [p] : [])]) {
@@ -215,35 +221,42 @@ function paint() {
     <div class="fu-stat"><span>Charges paid</span><b class="mono">${inr(A.charges)}</b></div>`;
   document.getElementById('fu-call').innerHTML = A.marginCall ? `<div class="fu-call">⚠️ <b>Margin call</b> — short by <b>${inr(A.marginCall.short)}</b>. Reduce lots (or exit) before the next open, or the broker squares you off there and charges ₹59.</div>` : '';
   document.getElementById('fu-ticket').innerHTML = A.pos ? positionHtml(px) : ticketHtml(px);
+  overlays();
   bindTicket();
   document.getElementById('fu-log').innerHTML = (F.log || []).slice(-40).reverse().map((l) => `<div class="fu-ev ${l.kind}"><span class="faint mono">${blind() ? `D${l.bar - F.s.startIndex + 1}` : new Date(F.data.candles[l.bar]?.[0] || 0).toLocaleDateString('en-IN', { day: '2-digit', month: 'short' })}</span> ${esc(l.text)}${l.pnl != null ? ` <b class="${cls(l.pnl)} mono">${inr(l.pnl, { sign: true })}</b>` : ''}</div>`).join('') || '<div class="empty-sm">Nothing yet. Plan a trade, then step forward.</div>';
 }
 
 const pendingLine = () => {
   const o = F.orders || {}; const bits = [];
-  if (o.entry) bits.push(`${o.entry.side === 'LONG' ? 'Buy' : 'Sell short'} ${o.entry.lots} lot${o.entry.lots > 1 ? 's' : ''}`);
+  if (o.entry) { const e = o.entry; bits.push(`${e.side === 'LONG' ? 'Buy' : 'Sell short'} ${e.lots} lot${e.lots > 1 ? 's' : ''}${e.type && e.type !== 'MARKET' ? ` · ${e.type} @ ${nf2.format(e.price)} · ${e.validity === 'GTT' ? 'GTT (until cancelled)' : 'Day'}` : ' · market'}`); }
   if (o.addLots) bits.push(`add ${o.addLots} lot${o.addLots > 1 ? 's' : ''}`);
   if (o.reduceLots) bits.push(`reduce ${o.reduceLots} lot${o.reduceLots > 1 ? 's' : ''}`);
   if (o.exitAll) bits.push('exit all');
-  return bits.length ? `<div class="fu-pending">⏳ At the next open: <b>${bits.join(', ')}</b> <button type="button" class="btn sm ghost" data-fu="cancel">Cancel</button></div>` : '';
+  const when = o.entry && o.entry.type && o.entry.type !== 'MARKET' ? 'Working order' : 'At the next open';
+  return bits.length ? `<div class="fu-pending">⏳ ${when}: <b>${bits.join(', ')}</b> <button type="button" class="btn sm ghost" data-fu="cancel">Cancel</button></div>` : '';
 };
 
 function ticketHtml(px) {
   const A = F.A; const o = F.draft || { side: 'LONG' };
-  return `<header class="card-h" style="margin-bottom:10px"><h3>New trade</h3><span class="sub">fills at the next open</span></header>
+  const type = o.type || 'MARKET';
+  const sub = { MARKET: 'fills at the next open', LIMIT: 'fills at your price or better', SL: 'triggers when price trades through' }[type];
+  return `<header class="card-h" style="margin-bottom:10px"><h3>New trade</h3><span class="sub">${sub}</span></header>
     ${pendingLine()}
     <form id="fu-order" class="stack" style="gap:10px">
       <div class="seg"><label><input type="radio" name="side" value="LONG" ${o.side !== 'SHORT' ? 'checked' : ''}><span>Buy</span></label><label><input type="radio" name="side" value="SHORT" ${o.side === 'SHORT' ? 'checked' : ''}><span>Sell short</span></label></div>
+      <div class="seg"><label title="Fills at the next open"><input type="radio" name="type" value="MARKET" ${type === 'MARKET' ? 'checked' : ''}><span>Market</span></label><label title="Buy at this price or lower (sell: or higher)"><input type="radio" name="type" value="LIMIT" ${type === 'LIMIT' ? 'checked' : ''}><span>Limit</span></label><label title="Stop-entry: buy when price rises to the trigger (sell: falls to it) — for breakouts"><input type="radio" name="type" value="SL" ${type === 'SL' ? 'checked' : ''}><span>SL</span></label></div>
+      ${type === 'MARKET' ? '' : `<div class="grid-2"><div class="field"><label>${type === 'SL' ? 'Trigger price' : 'Limit price'}</label><input class="input num" name="price" type="number" step="any" value="${o.price ?? ''}"></div><div class="field"><label>Validity</label><select class="input" name="validity"><option value="DAY">Day</option><option value="GTT" ${o.validity === 'GTT' ? 'selected' : ''}>GTT — until cancelled</option></select></div></div>`}
       <div class="grid-2"><div class="field"><label>Stop</label><input class="input num" name="stop" type="number" step="any" value="${o.stop ?? ''}" placeholder="price"></div><div class="field"><label>Target <span class="faint">(optional)</span></label><input class="input num" name="target" type="number" step="any" value="${o.target ?? ''}"></div></div>
       <div class="field"><label>Lots</label><div class="input-row"><input class="input num" name="lots" type="number" min="1" step="1" value="${o.lots ?? ''}"><button type="button" class="btn sm" data-fu="size-risk">Size to ${A.riskPct}% risk</button></div></div>
       <div id="fu-preview" class="fu-preview"></div>
-      <button class="btn primary" type="submit">Place at next open</button>
+      <button class="btn primary" type="submit">${type === 'MARKET' ? 'Place at next open' : `Place ${type === 'SL' ? 'SL' : 'limit'} order`}</button>
       <div class="err" id="fu-oerr"></div>
     </form>`;
 }
 
 function previewHtml(px) {
   const A = F.A; const o = F.draft || {};
+  px = plannedPrice(o, px);
   const lots = Number(o.lots) || 0; const stop = Number(o.stop) || null;
   const byRisk = lotsForRisk(A, px, stop); const byMargin = maxLotsByMargin(A, px);
   const lines = [`Max by margin: <b>${byMargin}</b> lot${byMargin === 1 ? '' : 's'}${stop ? ` · by ${A.riskPct}% risk: <b>${byRisk}</b>` : ' · add a stop to size by risk'}`];
@@ -285,7 +298,7 @@ function positionHtml(px) {
 function readDraft() {
   const f = document.getElementById('fu-order'); if (!f) return;
   const n = (k) => (f[k].value === '' ? null : Number(f[k].value));
-  F.draft = { side: f.side.value, stop: n('stop'), target: n('target'), lots: n('lots') };
+  F.draft = { side: f.side.value, type: f.type.value, price: f.price ? n('price') : (F.draft?.price ?? null), validity: f.validity ? f.validity.value : (F.draft?.validity || 'DAY'), stop: n('stop'), target: n('target'), lots: n('lots') };
 }
 
 function bindTicket() {
@@ -293,11 +306,13 @@ function bindTicket() {
   if (f) {
     const pv = () => { readDraft(); const el = document.getElementById('fu-preview'); if (el) el.innerHTML = previewHtml(last()[4]); };
     f.addEventListener('input', pv); pv();
+    // Switching order type adds / removes the price fields.
+    f.querySelectorAll('[name=type]').forEach((x) => x.addEventListener('change', () => { readDraft(); paint(); }));
     f.addEventListener('submit', (e) => {
       e.preventDefault(); readDraft();
-      const o = F.draft; const err = checkEntry(F.A, { side: o.side, lots: o.lots, stop: o.stop, target: o.target }, last()[4]);
+      const o = F.draft; const err = checkEntry(F.A, { side: o.side, lots: o.lots, stop: o.stop, target: o.target, type: o.type, price: o.price }, last()[4]);
       if (err) { document.getElementById('fu-oerr').textContent = err; return; }
-      F.orders = { entry: { side: o.side, lots: o.lots, stop: o.stop, target: o.target } };
+      F.orders = { entry: { side: o.side, lots: o.lots, stop: o.stop, target: o.target, type: o.type, ...(o.type !== 'MARKET' ? { price: o.price, validity: o.validity || 'DAY' } : {}) } };
       F.draft = null; paint(); save();
     });
   }
@@ -319,7 +334,7 @@ function stepOnce() {
   if (F.cursor + 1 >= F.data.candles.length) { finish(); return false; }
   const i = F.cursor + 1;
   const r = stepFut(F.A, F.data.candles[i], i, F.orders || {});
-  F.A = r.A; F.orders = {}; F.cursor = i;
+  F.A = r.A; F.orders = r.left || {}; F.cursor = i;
   for (const e of r.events) F.log.push({ bar: i, ...e });
   F.log = F.log.slice(-300);
   for (const e of r.events) if (e.kind === 'bad' || e.kind === 'exit') toast(`<div class="t-h">${esc(e.text)}</div>${e.pnl != null ? `<div class="mono ${cls(e.pnl)}">${inr(e.pnl, { sign: true })}</div>` : ''}`, e.kind === 'bad' ? 'err' : '');
@@ -559,7 +574,7 @@ async function onClick(e) {
       return rerender();
     }
     case 'size-risk': {
-      readDraft(); const o = F.draft; const px = last()[4];
+      readDraft(); const o = F.draft; const px = plannedPrice(o, last()[4]);
       if (!(o.stop > 0)) { document.getElementById('fu-oerr').textContent = 'Set a stop first — the stop decides the lots.'; return; }
       const n = lotsForRisk(F.A, px, o.stop);
       F.draft = { ...o, lots: Math.min(n, maxLotsByMargin(F.A, px)) || null };

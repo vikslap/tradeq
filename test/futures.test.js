@@ -97,3 +97,39 @@ test('scorecard says hurting when the trades lose on the underlying', () => {
   const sc = leverageScore([{ acc: { trades: [mk(-100), mk(-100), mk(50), mk(-100), mk(60)], calls: 0, maxDD: 0, riskPct: 1 } }]);
   assert.equal(sc.verdict.tone, 'bad');
 });
+
+test('limit entry: fills at the open if better, at the limit if the low reaches it, else expires or carries (GTT)', () => {
+  const e = (extra) => ({ entry: { side: 'LONG', lots: 1, stop: 19500, type: 'LIMIT', price: 19900, ...extra } });
+  let r = stepFut(acc(), bar(0, 20000, 20100, 19850, 20050), 0, e());
+  assert.equal(r.A.pos.entryPrice, 19900);
+  r = stepFut(acc(), bar(0, 19800, 19900, 19700, 19850), 0, e());
+  assert.equal(r.A.pos.entryPrice, 19800); // opened below the limit: filled at the open
+  r = stepFut(acc(), bar(0, 20000, 20100, 19950, 20050), 0, e());
+  assert.equal(r.A.pos, null); assert.ok(r.events.some((x) => /expired/.test(x.text))); assert.equal(r.left.entry, undefined);
+  r = stepFut(acc(), bar(0, 20000, 20100, 19950, 20050), 0, e({ validity: 'GTT' }));
+  assert.equal(r.A.pos, null); assert.equal(r.left.entry.price, 19900);
+});
+
+test('SL (stop-entry) buy triggers on the way up; a gap above fills at the open', () => {
+  const e = { entry: { side: 'LONG', lots: 1, stop: 19800, type: 'SL', price: 20100 } };
+  assert.equal(stepFut(acc(), bar(0, 20000, 20150, 19950, 20120), 0, e).A.pos.entryPrice, 20100);
+  assert.equal(stepFut(acc(), bar(0, 20200, 20300, 20150, 20250), 0, e).A.pos.entryPrice, 20200);
+  assert.equal(stepFut(acc(), bar(0, 20000, 20050, 19950, 20020), 0, e).A.pos, null);
+});
+
+test('on an intrabar fill only the stop is checked that bar', () => {
+  // Limit buy at 19900 fills; the same bar's low 19700 is under the stop 19800 → stopped at 19800.
+  const r = stepFut(acc(), bar(0, 20000, 20400, 19700, 20300), 0, { entry: { side: 'LONG', lots: 1, stop: 19800, target: 20300, type: 'LIMIT', price: 19900 } });
+  assert.equal(r.A.pos, null); assert.equal(r.A.trades[0].exitReason, 'Stop'); assert.equal(r.A.trades[0].exitPrice, 19800);
+  // Target touched the same bar but not taken (can't know the order).
+  const r2 = stepFut(acc(), bar(0, 20000, 20400, 19850, 20300), 0, { entry: { side: 'LONG', lots: 1, stop: 19800, target: 20300, type: 'LIMIT', price: 19900 } });
+  assert.ok(r2.A.pos);
+});
+
+test('entry checks for limit / SL', () => {
+  const A = acc();
+  assert.match(checkEntry(A, { side: 'LONG', lots: 1, type: 'SL', price: 19900 }, 20000), /above/);
+  assert.match(checkEntry(A, { side: 'LONG', lots: 1, type: 'LIMIT' }, 20000), /limit price/);
+  assert.match(checkEntry(A, { side: 'LONG', lots: 1, type: 'LIMIT', price: 19900, stop: 19950 }, 20000), /below your entry/);
+  assert.equal(checkEntry(A, { side: 'SHORT', lots: 1, type: 'SL', price: 19900, stop: 20100 }, 20000), null);
+});

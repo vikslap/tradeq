@@ -120,7 +120,8 @@ A tab in Practice for trading **past futures charts** (Kite's continuous contrac
 - **Mark to market daily**: account value, margin blocked, free margin and a leverage gauge; the account value is drawn under the price chart.
 - **Margin calls**: if the account closes below the required margin, you get a margin call. Reduce or exit before the next open, or the broker squares you off there (+ ₹59).
 - **Costs**: Zerodha's futures charges on every fill, plus a monthly rollover (one exit + one entry) while you hold.
-- Orders fill at the next open; stops and targets fill intrabar (at the open on a gap, stop first if a bar hits both). Add and reduce lots any time.
+- **Order types, as on Kite**: Market (fills at the next open), Limit (your price or better) and SL (stop-entry for breakouts: buy when price rises to the trigger, sell when it falls to it; a gap past it fills at the open). Limit and SL orders are **Day** (expire if not filled that session) or **GTT** (wait until filled or cancelled), and show as dotted lines on the chart. On the bar a limit or SL fills partway, only the stop is checked (we can't know if the target came after the fill).
+- Stops and targets fill intrabar (at the open on a gap, stop first if a bar hits both). Add and reduce lots any time.
 - **Review**: return on capital vs buy-and-hold of the underlying, max drawdown, and each trade's leverage, the move you caught, and what leverage made of it (% of account, R, worst open loss).
 
 **The scorecard** (across all futures sessions) answers *is leverage working for me?*:

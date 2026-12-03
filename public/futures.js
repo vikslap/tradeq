@@ -88,15 +88,29 @@ export function lotsForRisk(A, price, stop) {
   return Math.max(0, Math.floor(budget / (Math.abs(price - stop) * A.units)));
 }
 
-/** Check an entry before queuing it (the fill price is only known at the next open). */
-export function checkEntry(A, { side, lots, stop, target }, last) {
+export const ORDER_TYPES = ['MARKET', 'LIMIT', 'SL'];
+/** The price an entry is planned at: the limit / trigger, or the last close for a market order. */
+export const plannedPrice = (o, last) => (o.type === 'LIMIT' || o.type === 'SL') && o.price > 0 ? o.price : last;
+
+/**
+ * Check an entry before queuing it. Types, as on Kite:
+ *   MARKET — fills at the next open.
+ *   LIMIT  — fills at your price or better (buy: at or below it).
+ *   SL     — a stop-entry: triggers when price trades through your trigger (buy: at or above it,
+ *            for breakouts) and fills there, or at the open if it gaps past.
+ * validity: DAY (next session only) or GTT (stays until it fills or you cancel).
+ */
+export function checkEntry(A, { side, lots, stop, target, type = 'MARKET', price = null }, last) {
   if (A.pos) return 'You already have a position. Add to it or exit first.';
   if (!(lots >= 1) || !Number.isInteger(lots)) return 'Lots must be a whole number, 1 or more.';
   const d = dirOf(side);
-  if (stop != null && (stop - last) * d >= 0) return `For a ${side === 'SHORT' ? 'short' : 'long'} the stop must be ${d > 0 ? 'below' : 'above'} the price.`;
-  if (target != null && (target - last) * d <= 0) return `The target must be ${d > 0 ? 'above' : 'below'} the price.`;
-  const need = marginFor(A, lots * A.units, last);
-  if (need > freeMargin(A, last)) return `Not enough margin: ${lots} lot${lots > 1 ? 's' : ''} need about ₹${Math.round(need).toLocaleString('en-IN')}, you have ₹${Math.round(Math.max(0, freeMargin(A, last))).toLocaleString('en-IN')} free (max ${maxLotsByMargin(A, last)}).`;
+  if (type !== 'MARKET' && !(price > 0)) return `Enter the ${type === 'SL' ? 'trigger' : 'limit'} price.`;
+  if (type === 'SL' && (price - last) * d <= 0) return `A ${d > 0 ? 'buy' : 'sell'} SL trigger must be ${d > 0 ? 'above' : 'below'} the price (${last}) — otherwise use a limit order.`;
+  const at = plannedPrice({ type, price }, last);
+  if (stop != null && (stop - at) * d >= 0) return `For a ${side === 'SHORT' ? 'short' : 'long'} the stop must be ${d > 0 ? 'below' : 'above'} your entry price (${at}).`;
+  if (target != null && (target - at) * d <= 0) return `The target must be ${d > 0 ? 'above' : 'below'} your entry price (${at}).`;
+  const need = marginFor(A, lots * A.units, at);
+  if (need > freeMargin(A, last)) return `Not enough margin: ${lots} lot${lots > 1 ? 's' : ''} need about ₹${Math.round(need).toLocaleString('en-IN')}, you have ₹${Math.round(Math.max(0, freeMargin(A, last))).toLocaleString('en-IN')} free (max ${maxLotsByMargin(A, at)}).`;
   return null;
 }
 
@@ -106,13 +120,16 @@ export function checkEntry(A, { side, lots, stop, target }, last) {
  * Order of events at the open: your exit / reduce; a margin call not fixed → squared off;
  * monthly rollover; your add / entry; then the stop and target through the bar
  * (gaps fill at the open, stop assumed first). At the close: mark to market, margin check.
- * Returns { A, events } — a new account; the old one is untouched.
+ * Returns { A, events, left } — a new account (the old one is untouched) and `left`: orders still
+ * waiting (an unfilled GTT limit / SL entry), to queue again for the next bar.
  */
 export function stepFut(A0, bar, i, orders = {}) {
   const A = structuredClone(A0);
   const [ts, o, h, l, c] = bar;
   const time = new Date(ts).toISOString();
   const ev = [];
+  const left = {};
+  let filledIntrabar = false;
   const fee = (side, value) => { const x = chargeOf(A.exchange, side, value); A.cash -= x; A.charges += x; if (A.pos) { A.pos.chg = (A.pos.chg || 0) + x; A.pos.turn = (A.pos.turn || 0) + value; } return x; };
   const closeSide = () => (A.pos.side === 'LONG' ? 'SELL' : 'BUY');
   const book = (r, extra = {}) => {
@@ -173,26 +190,52 @@ export function stepFut(A0, bar, i, orders = {}) {
     } else ev.push({ kind: 'bad', text: 'Add skipped: not enough free margin at the open.' });
   }
 
-  // 5) New entry at the open.
+  // 5) New entry: market at the open; limit / SL when price reaches it.
   if (!A.pos && orders.entry && !forced) {
     const e = orders.entry; const d = dirOf(e.side); const q = e.lots * A.units;
-    const gapped = e.stop != null && (o - e.stop) * d <= 0;
-    const need = marginFor(A, q, o);
-    if (gapped) ev.push({ kind: 'bad', text: `Entry cancelled: the market opened at ${r2(o)}, past your stop ${r2(e.stop)}.` });
-    else if (need > A.cash) ev.push({ kind: 'bad', text: `Entry rejected: ${e.lots} lot${e.lots > 1 ? 's' : ''} need ₹${Math.round(need).toLocaleString('en-IN')} margin at the open, you have ₹${Math.round(A.cash).toLocaleString('en-IN')}.` });
-    else {
-      const eq0 = A.cash;
-      A.pos = { side: e.side, qty: q, entryPrice: r2(o), entryBar: i, entryTime: time, stop: e.stop ?? null, initialStop: e.stop ?? null, target: e.target ?? null, units: [{ price: r2(o), qty: q, bar: i, time }], exits: [], eq0, peakNotional: q * o, chg: 0, turn: 0, calls: 0, minEq: eq0, rolls: 0 };
-      fee(e.side === 'LONG' ? 'BUY' : 'SELL', q * o);
-      ev.push({ kind: 'info', text: `${e.side === 'LONG' ? '🟢 Bought' : '🔴 Sold short'} ${e.lots} lot${e.lots > 1 ? 's' : ''} @ ${r2(o)} · ${((q * o) / eq0).toFixed(1)}× leverage` });
+    const type = e.type || 'MARKET';
+    let px = null; let atOpen = false;
+    if (type === 'MARKET') { px = o; atOpen = true; }
+    else if (type === 'LIMIT') {
+      // Buy limit: at the open if it opens at/below your price, else at your price if the low reaches it.
+      if ((o - e.price) * d <= 0) { px = o; atOpen = true; } else if (d > 0 ? l <= e.price : h >= e.price) px = e.price;
+    } else if (type === 'SL') {
+      // Buy SL (stop-entry): at the open if it gaps above the trigger, else at the trigger when the high reaches it.
+      if ((o - e.price) * d >= 0) { px = o; atOpen = true; } else if (d > 0 ? h >= e.price : l <= e.price) px = e.price;
+    }
+    const what = `${e.side === 'LONG' ? 'Buy' : 'Sell'} ${type === 'MARKET' ? '' : `${type} @ ${r2(e.price)} `}${e.lots} lot${e.lots > 1 ? 's' : ''}`;
+    if (px == null) {
+      if (e.validity === 'GTT') left.entry = e;
+      else ev.push({ kind: 'info', text: `⌛ ${what} didn't fill today — expired (Day order).` });
+    } else {
+      const need = marginFor(A, q, px);
+      const past = e.stop != null && (px - e.stop) * d <= 0;
+      if (past) ev.push({ kind: 'bad', text: `Entry cancelled: it would fill at ${r2(px)}, past your stop ${r2(e.stop)}.` });
+      else if (need > A.cash) ev.push({ kind: 'bad', text: `Entry rejected: ${e.lots} lot${e.lots > 1 ? 's' : ''} need ₹${Math.round(need).toLocaleString('en-IN')} margin at ${r2(px)}, you have ₹${Math.round(A.cash).toLocaleString('en-IN')}.` });
+      else {
+        const eq0 = A.cash;
+        A.pos = { side: e.side, qty: q, entryPrice: r2(px), entryBar: i, entryTime: time, stop: e.stop ?? null, initialStop: e.stop ?? null, target: e.target ?? null, units: [{ price: r2(px), qty: q, bar: i, time }], exits: [], eq0, peakNotional: q * px, chg: 0, turn: 0, calls: 0, minEq: eq0, rolls: 0 };
+        fee(e.side === 'LONG' ? 'BUY' : 'SELL', q * px);
+        filledIntrabar = !atOpen;
+        ev.push({ kind: 'info', text: `${e.side === 'LONG' ? '🟢 Bought' : '🔴 Sold short'} ${e.lots} lot${e.lots > 1 ? 's' : ''} @ ${r2(px)}${type === 'MARKET' ? '' : ` (${type}${atOpen ? ', at the open' : ''})`} · ${((q * px) / eq0).toFixed(1)}× leverage` });
+      }
     }
   }
 
-  // 6) Stop and target through the bar.
+  // 6) Stop and target through the bar. On a bar where the entry filled intrabar we can't know
+  // what came after the fill: only the stop is checked (conservative), at the stop price.
   if (A.pos && !forced) {
     const meta = A.pos;
-    const r = stepBar(meta, bar, i);
-    if (r.parts?.length) book(r);
+    if (filledIntrabar) {
+      const d = dirOf(meta.side);
+      if (meta.stop != null && (d > 0 ? l <= meta.stop : h >= meta.stop)) {
+        const r = exitPart(meta, meta.stop, meta.qty, i, ts, 'Stop');
+        book({ part: r.part, closed: r.closed, position: r.position });
+      }
+    } else {
+      const r = stepBar(meta, bar, i);
+      if (r.parts?.length) book(r);
+    }
   }
 
   // 7) Close: mark to market, worst point of the day, margin check, equity curve.
@@ -212,7 +255,7 @@ export function stepFut(A0, bar, i, orders = {}) {
   A.peak = Math.max(A.peak, eq);
   A.maxDD = Math.min(A.maxDD, A.peak > 0 ? eq / A.peak - 1 : 0);
   A.lastTs = ts;
-  return { A, events: ev };
+  return { A, events: ev, left };
 }
 
 /** End of session: close anything still open at the last close. */
