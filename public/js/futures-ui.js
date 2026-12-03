@@ -7,7 +7,8 @@ import { listFor } from './kiteinst.js';
 import { currentContract } from '../instruments.js';
 import { addPriceSeries } from '../chartstyle.js';
 import { emaValues } from '../exitlab.js';
-import { maColor } from '../mastyle.js';
+import { maColor, maChips, practiceMas, setPracticeMas, MA_PERIODS } from '../mastyle.js';
+import { attachDrawings, drawToolbar } from '../drawing.js';
 import { createChart, LineSeries, HistogramSeries, LineStyle, CrosshairMode, createSeriesMarkers } from '../vendor/lightweight-charts.mjs';
 import {
   FUT_CATALOG, catalogOf, defaultMargin, randomFutStart, newAccount, stepFut, closeOut, equityAt, usedMargin, freeMargin, leverageAt,
@@ -113,8 +114,8 @@ function scoreHtml() {
 // ---------- game ----------
 function gameShell() {
   return `<div class="pa-grid">
-    <section class="card" style="padding:12px"><div class="row wrap" style="justify-content:space-between;margin-bottom:8px">
-      <div class="row wrap" style="gap:8px"><b id="fu-title"></b><span class="pill">Daily</span><span class="pill" id="fu-lot"></span></div><span class="muted mono" id="fu-date"></span></div>
+    <section class="card" style="padding:12px" data-chart-wrap><div class="row wrap" style="justify-content:space-between;margin-bottom:8px;gap:8px">
+      <div class="row wrap" style="gap:8px"><b id="fu-title"></b><span class="pill">Daily</span><span class="pill" id="fu-lot"></span>${maChips(practiceMas(), 'data-fu-ema')}${drawToolbar()}</div><span class="muted mono" id="fu-date"></span></div>
       <div id="fu-call"></div>
       <div id="fu-chart" style="height:600px"></div>
       <div class="row wrap" style="margin-top:10px;gap:8px">
@@ -134,7 +135,7 @@ const last = () => F.data.candles[F.cursor];
 const blind = () => F.s.blind && F.s.status === 'active';
 
 function buildChart() {
-  F.chart?.remove();
+  F.draw?.destroy(); F.chart?.remove();
   const el = document.getElementById('fu-chart'); if (!el) return;
   const C = { text: css('--muted'), border: css('--border'), green: css('--green'), red: css('--red'), accent: css('--accent'), gold: css('--gold') };
   F.C = C;
@@ -149,7 +150,7 @@ function buildChart() {
   F.series = addPriceSeries(F.chart, C);
   F.vol = F.chart.addSeries(HistogramSeries, { priceScaleId: 'v', priceFormat: { type: 'volume' }, lastValueVisible: false, priceLineVisible: false });
   F.chart.priceScale('v').applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
-  F.emas = [20, 50].map((n) => ({ n, v: emaValues(F.data.candles, n), s: F.chart.addSeries(LineSeries, { color: maColor(n), lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }) }));
+  F.emas = practiceMas().map((n) => ({ n, v: emaValues(F.data.candles, n), s: F.chart.addSeries(LineSeries, { color: maColor(n), lineWidth: n === 200 ? 2 : 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }) }));
   // Account value in its own pane: this is where leverage shows.
   F.eq = F.chart.addSeries(LineSeries, { color: C.accent, lineWidth: 2, priceLineVisible: false, lastValueVisible: true, title: 'Account', priceFormat: { type: 'price', precision: 0, minMove: 1 } }, 1);
   const panes = F.chart.panes(); if (panes[1]) panes[1].setHeight(130);
@@ -157,6 +158,9 @@ function buildChart() {
   F.lines = [];
   F.eqLine = F.eq.createPriceLine({ price: F.A.capital, color: C.text, lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: false, title: 'start' });
   setChartData(true);
+  // Trendlines, levels and the ruler — same tools as the chart replay, saved per session.
+  F.draw = attachDrawings({ chart: F.chart, series: F.series, host: el, key: `fu:${F.s.id}`,
+    times: () => F.data.candles.slice(0, F.cursor + 1).map((c) => c[0]), candles: () => F.data.candles.slice(0, F.cursor + 1) });
 }
 
 function setChartData(fit = false) {
@@ -349,7 +353,7 @@ async function finish() {
   F.s.status = 'done';
   await save(true);
   const s = sessions().find((x) => x.id === F.s.id);
-  const data = F.data; F.chart?.remove(); F = null;
+  const data = F.data; F.draw?.destroy(); F.chart?.remove(); F = null;
   rerender();
   if (s) openReview(s, data);
 }
@@ -399,7 +403,8 @@ async function resume(id, review = false) {
 }
 
 // ---------- review ----------
-function openReview(s, data) {
+let REV = null; // the review on screen, so EMA / chart-style changes can redraw it
+function openReview(s, data, { scroll = true } = {}) {
   const A = s.acc; const cs = data.candles;
   const endEq = A.curve?.at(-1)?.[1] ?? A.cash; const ret = endEq / A.capital - 1;
   const a = cs[s.startIndex]; const z = cs[Math.min(cs.length - 1, s.cursor ?? cs.length - 1)];
@@ -409,7 +414,7 @@ function openReview(s, data) {
     <div class="kpis" style="margin-bottom:14px">${[['Return on capital', `<span class="${cls(ret)}">${pct(ret)}</span>`, `${inr(A.capital)} → ${inr(endEq)}`], ['Max drawdown', `<span class="neg">${pct(A.maxDD)}</span>`, 'close to close'],
       ['Underlying', `<span class="${cls(hold)}">${pct(hold)}</span>`, 'buy & hold, no leverage'], ['Trades', (A.trades || []).length, `${A.calls || 0} margin call${A.calls === 1 ? '' : 's'}${A.forced ? `, ${A.forced} forced` : ''}`], ['Charges', inr(A.charges), 'incl. rollovers']]
       .map(([k, v, x]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${x}</div></div>`).join('')}</div>
-    <div id="fu-rchart" style="height:520px"></div>
+    <div data-chart-wrap><div class="row wrap" style="margin-bottom:6px;gap:8px">${maChips(practiceMas(), 'data-fu-ema')}${drawToolbar()}<span class="faint" style="font-size:12px">Shift+click to measure</span></div><div id="fu-rchart" style="height:520px;position:relative"></div></div>
     ${(A.trades || []).length ? `<div class="table-wrap" style="margin-top:12px"><table class="tbl fu-tbl"><thead><tr><th>Side</th><th>Lots</th><th>Entry → exit</th><th>Exit</th><th class="r">Leverage</th><th class="r">Underlying</th><th class="r">Net</th><th class="r">% of acct</th><th class="r">R</th><th class="r" title="Worst open loss while you held, as % of the account at entry">Worst open</th></tr></thead><tbody>
       ${A.trades.map((t) => `<tr><td data-l="Side"><span class="side ${t.side}">${t.side}</span></td><td class="num" data-l="Lots">${nf0.format(t.lots)}${t.units?.length > 1 ? ` <small class="faint">(${t.units.length - 1} add${t.units.length > 2 ? 's' : ''})</small>` : ''}</td><td class="num" data-l="Prices">${nf2.format(t.entryPrice)} → ${nf2.format(t.exitPrice)}</td><td class="faint" data-l="Exit">${esc(t.exitReason)}${t.calls ? ` · ⚠${t.calls}` : ''}${t.rolls ? ` · 🔁${t.rolls}` : ''}</td>
         <td class="r num ${levTone(t.peakLev)}" data-l="Leverage">${lev(t.peakLev)}</td><td class="r num ${cls(t.move)}" data-l="Underlying">${pct(t.move, 2)}</td><td class="r num ${cls(t.net)}" data-l="Net">${inr(t.net, { sign: true })}</td><td class="r num ${cls(t.net)}" data-l="% of acct">${pct(t.net / t.eq0)}</td><td class="r num ${cls(t.r)}" data-l="R">${rfmt(t.r)}</td><td class="r num neg" data-l="Worst open">${pct(t.worstPct)}</td></tr>`).join('')}
@@ -419,6 +424,11 @@ function openReview(s, data) {
   const ch = createChart(document.getElementById('fu-rchart'), { autoSize: true, layout: { background: { color: 'transparent' }, textColor: C.text, fontSize: 11, attributionLogo: true }, grid: { vertLines: { visible: false }, horzLines: { color: 'rgba(128,128,128,.08)' } }, timeScale: { borderColor: C.border }, rightPriceScale: { borderColor: C.border } });
   const ser = addPriceSeries(ch, C);
   ser.setData(cs.map((c) => ({ time: toTime(c[0]), open: c[1], high: c[2], low: c[3], close: c[4] })));
+  for (const n of practiceMas()) {
+    const v = emaValues(cs, n);
+    ch.addSeries(LineSeries, { color: maColor(n), lineWidth: n === 200 ? 2 : 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false })
+      .setData(cs.map((c, i) => (v[i] == null ? { time: toTime(c[0]) } : { time: toTime(c[0]), value: v[i] })));
+  }
   const eqS = ch.addSeries(LineSeries, { color: C.accent, lineWidth: 2, priceLineVisible: false, title: 'Account', priceFormat: { type: 'price', precision: 0, minMove: 1 } }, 1);
   eqS.setData((A.curve || []).map(([t, v]) => ({ time: toTime(t), value: v })));
   const panes = ch.panes(); if (panes[1]) panes[1].setHeight(130);
@@ -431,7 +441,9 @@ function openReview(s, data) {
   marks.sort((p, q) => (p.time > q.time ? 1 : p.time < q.time ? -1 : 0));
   createSeriesMarkers(ser, marks);
   ch.timeScale().setVisibleLogicalRange({ from: Math.max(0, s.startIndex - 40), to: Math.min(cs.length, (s.cursor ?? cs.length) + 20) });
-  root.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  REV = { s, data };
+  attachDrawings({ chart: ch, series: ser, host: document.getElementById('fu-rchart'), key: `fu:${s.id}`, times: () => cs.map((c) => c[0]), candles: () => cs });
+  if (scroll) root.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 // ---------- setup ----------
@@ -493,10 +505,27 @@ function bindSetup(form) {
 }
 
 // ---------- mount & actions ----------
+// EMA toggles and the candles/bars + EMA colour switches redraw whichever futures chart is open.
+function redrawCharts() {
+  if (F && F.s.status === 'active' && document.getElementById('fu-chart')) { buildChart(); paint(); return; }
+  const host = document.getElementById('fu-rchart');
+  if (REV && host) openReview(REV.s, REV.data, { scroll: false });
+}
+function onChange(e) {
+  const n = +e.target.dataset?.fuEma; if (!n || !document.getElementById('fu-root')) return;
+  const on = practiceMas();
+  setPracticeMas(MA_PERIODS.filter((x) => (x === n ? e.target.checked : on.includes(x))));
+  redrawCharts();
+}
 let bound = false;
 export function mountFutures() {
   const root = document.getElementById('fu-root'); if (!root) return;
-  if (!bound) { bound = true; document.addEventListener('click', onClick); document.addEventListener('keydown', onKey); }
+  if (!bound) {
+    bound = true;
+    document.addEventListener('click', onClick); document.addEventListener('keydown', onKey); document.addEventListener('change', onChange);
+    window.addEventListener('tq:chartstyle', () => { if (document.getElementById('fu-root')) redrawCharts(); });
+  }
+  REV = null;
   const form = document.getElementById('fu-setup');
   if (form) { bindSetup(form); loadNames(); if (form.name.value && !form.units.value) fillInstrument(form, { quiet: true }); }
   const sc = document.getElementById('fu-score'); if (sc) sc.innerHTML = scoreHtml();

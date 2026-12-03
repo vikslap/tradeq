@@ -116,6 +116,7 @@ A tab in Practice for trading **past futures charts** (Kite's continuous contrac
 - **Pick an underlying**: Nifty, Bank Nifty, stock futures or MCX (Gold Mini, Silver Mini, Crude Mini and more), or **🎲 Surprise me** for a random one and a random date, in blind mode.
 - **Lots and margin**: the lot size comes from Kite's current contract (MCX multipliers are built in), and the margin % from Kite's margin calculator for today, both editable. Today's values are applied to the past.
 - **Sizing help**: the ticket shows the position value as a multiple of your account (leverage), the margin it blocks, what you lose at the stop as % of the account, and how big a move wipes out the margin or the account. **Size to 1% risk** lets the stop decide the lots.
+- **Same chart tools as the chart replay**: EMA 20/50/200 toggles (with your colours), candles or OHLC bars, trendlines, horizontal levels and the ruler (Shift+click). Drawings are saved per session in this browser and show again in the review.
 - **Mark to market daily**: account value, margin blocked, free margin and a leverage gauge; the account value is drawn under the price chart.
 - **Margin calls**: if the account closes below the required margin, you get a margin call. Reduce or exit before the next open, or the broker squares you off there (+ ₹59).
 - **Costs**: Zerodha's futures charges on every fill, plus a monthly rollover (one exit + one entry) while you hold.
