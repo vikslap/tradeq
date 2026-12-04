@@ -868,3 +868,8 @@ details.rc-more > section.card { box-shadow: none; border: 0; padding: 0; margin
 }
 .pill.pos { color: var(--green); background: color-mix(in srgb, var(--green) 14%, transparent); }
 .pill.neg { color: var(--red); background: color-mix(in srgb, var(--red) 14%, transparent); }
+.fu-cap { margin-top: 6px; padding: 7px 9px; border-radius: 8px; border-left: 3px solid var(--border); background: var(--bg-2); }
+.fu-cap.ok { border-left-color: var(--green); } .fu-cap.warn { border-left-color: var(--gold); } .fu-cap.bad { border-left-color: var(--red); }
+.fu-calc { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.fu-calc summary { cursor: pointer; font-weight: 600; font-size: 13.5px; }
+.fu-calc-out { font-size: 13px; }

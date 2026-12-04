@@ -14,7 +14,7 @@ import { loadBreadth } from './breadth.js';
 import { createChart, LineSeries, HistogramSeries, LineStyle, CrosshairMode, createSeriesMarkers } from '../vendor/lightweight-charts.mjs';
 import {
   FUT_CATALOG, catalogOf, defaultMargin, randomFutStart, newAccount, stepFut, closeOut, equityAt, usedMargin, freeMargin, leverageAt,
-  maxLotsByMargin, lotsForRisk, checkEntry, leverageScore, marginFor, plannedPrice, contextOf,
+  maxLotsByMargin, lotsForRisk, checkEntry, leverageScore, marginFor, plannedPrice, contextOf, capitalFor, gapStats, capitalNeeds,
 } from '../futures.js';
 import { avgEntry } from '../practice.js';
 
@@ -68,7 +68,16 @@ function setupHtml() {
       </div>
       <div class="row wrap" style="justify-content:space-between;gap:10px"><span class="faint" style="font-size:12px;max-width:640px">Today's lot size and margin are applied to the past (exchanges change both over time). Monthly rollovers are charged as one exit + one entry. Daily candles only — Kite keeps continuous history for futures on daily data.</span><button class="btn primary" type="submit">▶ Start replay</button></div>
       <div class="err" id="fu-err"></div>
-    </form></section>`;
+    </form>
+    <details class="fu-calc" id="fu-calc"><summary>🧮 How much capital do I need to risk only ${o.riskPct}% on a trade?</summary>
+      <div class="grid-3" style="margin-top:10px">
+        <div class="field"><label>Price</label><input class="input num" data-calc="price" type="number" step="any" placeholder="e.g. 4100"></div>
+        <div class="field"><label>Stop distance (% of price)</label><input class="input num" data-calc="stop" type="number" step="0.1" value="2"></div>
+        <div class="field"><label>Gap allowance (% beyond the stop)</label><input class="input num" data-calc="gap" type="number" step="0.1" value="1"></div>
+      </div>
+      <div class="faint" style="font-size:12px">Uses the lot size, margin and risk % above. A bad overnight gap is often 1–2% for stocks and indices, more for crude and natural gas.</div>
+      <div id="fu-calc-out" class="fu-calc-out"></div>
+    </details></section>`;
 }
 
 function historyHtml() {
@@ -141,6 +150,7 @@ function scoreHtml() {
     ${payoffHtml(x)}
     <div class="grid-2" style="gap:16px;align-items:start;margin-top:16px">${contextHtml(x)}${affordHtml(x)}</div>
     ${riskHtml(x)}
+    ${capitalHtml(done)}
   </section>`;
 }
 
@@ -176,6 +186,18 @@ function affordHtml(x) {
     ${x.streakTable.map((r) => `<tr><td data-l="Leverage"><b>${lev(r.lev)}</b>${r.yours ? ' <span class="pill">yours</span>' : ''}</td><td class="r num ${r.dd > 0.2 ? 'neg' : r.dd > 0.1 ? 'gold' : ''}" data-l="Drawdown">${pct(-r.dd)}</td></tr>`).join('')}
   </tbody></table></div><div class="faint" style="font-size:12px;margin-top:6px">Longest losing streak so far: <b>${x.streak}</b>. Over 50 trades at your win rate, expect one of about <b>${x.expStreak}</b>. Each loss is your average loss scaled to that leverage.</div>` : '';
   return `<div><h4 class="fu-h">How much leverage can you afford?</h4><div style="font-size:13px;line-height:1.55">${head}</div>${tbl}</div>`;
+}
+
+function capitalHtml(done) {
+  const risk = done[0]?.acc?.riskPct ?? 1;
+  const c = capitalNeeds(done, { riskPct: risk });
+  if (!c.rows.length) return '';
+  return `<h4 class="fu-h" style="margin-top:18px">Capital needed to risk only ${risk}% per trade</h4>
+    <div style="font-size:13px;line-height:1.55;margin-bottom:8px">With ${inr(c.capital)}, <b class="${c.fit === c.rows.length ? 'pos' : c.fit ? 'gold' : 'neg'}">${c.fit} of ${c.rows.length}</b> of your trades could take even 1 lot within ${risk}% at their stops. For 1 lot within ${risk}% on 9 in 10 of them (gaps you took included), you'd need about <b>${inr(c.need90)}</b>.</div>
+    <div class="table-wrap"><table class="tbl fu-tbl"><thead><tr><th>Underlying</th><th class="r">Lot</th><th class="r">Trades</th><th class="r">Typical stop</th><th class="r">Margin / lot</th><th class="r" title="Median capital so 1 lot loses only your % at the stop">Capital for 1 lot</th><th class="r" title="Largest, including any gap past the stop you suffered">Worst case</th></tr></thead><tbody>
+    ${c.groups.map((g) => `<tr><td data-l="Underlying"><b>${esc(g.name)}</b> <small class="muted">${g.exchange}</small></td><td class="r num" data-l="Lot">${nf0.format(g.units)}</td><td class="r num" data-l="Trades">${g.n}</td><td class="r num" data-l="Typical stop">${pct(g.stopPct, 1, false)}</td><td class="r num" data-l="Margin / lot">${inr(g.margin)}</td><td class="r num ${g.need > c.capital ? 'neg' : 'pos'}" data-l="Capital for 1 lot"><b>${inr(g.need)}</b></td><td class="r num" data-l="Worst case">${inr(g.needMax)}</td></tr>`).join('')}
+    </tbody></table></div>
+    <div class="faint" style="font-size:12px;margin-top:6px">Capital = (stop distance × units in a lot) ÷ ${risk}%. To trade within ${risk}% with less capital: a closer stop (if the chart allows one), a mini contract (Gold Mini, Silver Mini, Crude Mini, Nat Gas Mini) or an index future instead of a stock future.</div>`;
 }
 
 function riskHtml(x) {
@@ -363,7 +385,23 @@ function previewHtml(px) {
     lines.push(risk != null ? `At the stop you lose about <b class="neg">${inr(risk)}</b> = <b class="${risk / eq > A.riskPct / 100 * 1.05 ? 'neg' : ''}">${pct(risk / eq, 2, false)}</b> of the account${risk / eq > (A.riskPct / 100) * 1.05 ? ` — over your ${A.riskPct}% rule` : ''}` : '<span class="gold">No stop: a gap can take far more than you planned.</span>');
     const move = A.marginPct; lines.push(`A ${(move * 100).toFixed(0)}% move against you wipes out the margin; a ${(eq / val * 100).toFixed(1)}% move wipes out the account.`);
   }
+  if (stop) lines.push(capitalLine(px, stop, Math.max(1, lots)));
   return lines.map((l) => `<div>${l}</div>`).join('');
+}
+
+/** Gap and ATR stats for the bar on screen (cached per bar). */
+function gs() {
+  if (!F.gs || F.gs.at !== F.cursor) F.gs = { at: F.cursor, v: gapStats(F.data.candles, F.cursor) };
+  return F.gs.v;
+}
+/** "To lose only 1% here you need ₹X" for the planned trade. */
+function capitalLine(px, stop, lots) {
+  const A = F.A; const g = gs(); const eq = equityAt(A, px);
+  const c = capitalFor({ units: A.units, entry: px, stop, lots, riskPct: A.riskPct, gapPct: g.gap95 || 0, marginPct: A.marginPct });
+  if (!c) return '';
+  const ok = c.safe <= eq; const okStop = c.byRisk <= eq;
+  const atr = g.atrPct ? c.stopPct / g.atrPct : null;
+  return `<div class="fu-cap ${ok ? 'ok' : okStop ? 'warn' : 'bad'}">🧮 To lose only <b>${A.riskPct}%</b> on ${lots} lot${lots > 1 ? 's' : ''} with this stop you need <b>${inr(c.byRisk)}</b>${g.gap95 ? `, or <b>${inr(c.safe)}</b> allowing a bad overnight gap (${pct(g.gap95, 1, false)}, 1 day in 20 here)` : ''}${c.marginBound ? ' — margin decides, not the stop' : ''}. You have <b>${inr(eq)}</b>${ok ? ' ✓' : okStop ? ' — fine at the stop, short if it gaps' : ` — <b>${inr(c.safe - eq)}</b> short`}.${atr != null ? `<br>Stop = <b>${atr.toFixed(1)}×</b> the daily range (ATR ${pct(g.atrPct, 1, false)})${atr < 1 ? ' <span class="gold">— tighter than one normal day: noise can hit it</span>' : ''}.` : ''}</div>`;
 }
 
 function positionHtml(px) {
@@ -671,7 +709,24 @@ async function kiteMargin(form, symbol, ex) {
   } catch { /* keep the estimate */ }
 }
 
+function paintCalc(form) {
+  const out = document.getElementById('fu-calc-out'); if (!out) return;
+  const v = (k) => Number(document.querySelector(`[data-calc="${k}"]`)?.value);
+  const price = v('price'); const stopPct = v('stop') / 100; const gap = (v('gap') || 0) / 100;
+  const units = Number(form.units.value); const m = Number(form.marginPct.value) / 100; const risk = Number(form.riskPct.value) || 1; const cap = Number(form.capital.value) || 0;
+  if (!(price > 0 && stopPct > 0 && units > 0)) { out.innerHTML = '<span class="faint">Enter the price (and pick an underlying above for its lot size).</span>'; return; }
+  const rows = [1, 2, 3, 5].map((lots) => ({ lots, c: capitalFor({ units, entry: price, stop: price * (1 - stopPct), lots, riskPct: risk, gapPct: gap, marginPct: m || null }) }));
+  const c1 = rows[0].c;
+  out.innerHTML = `<div style="margin:8px 0">1 lot = ${nf0.format(units)} units × ₹${nf2.format(price)} = <b>${inr(units * price)}</b> of position${m ? ` · margin about <b>${inr(c1.margin)}</b>` : ''}. A ${pct(stopPct, 1, false)} stop risks <b>${inr(c1.stopRisk)}</b> per lot${gap ? `, <b>${inr(c1.stopRisk + c1.gapRisk)}</b> with a ${pct(gap, 1, false)} gap` : ''}.</div>
+    <div class="table-wrap"><table class="tbl fu-tbl"><thead><tr><th>Lots</th><th class="r">Capital to risk ${risk}% at the stop</th><th class="r">Safe (with the gap${m ? ', margin ×1.5' : ''})</th><th class="r">Leverage at safe capital</th><th class="r">Your ${inr(cap)}</th></tr></thead><tbody>
+    ${rows.map(({ lots, c }) => `<tr><td data-l="Lots"><b>${lots}</b></td><td class="r num" data-l="At the stop">${inr(c.byRisk)}</td><td class="r num" data-l="Safe"><b>${inr(c.safe)}</b>${c.marginBound ? ' <small class="faint">margin</small>' : ''}</td><td class="r num" data-l="Leverage">${lev(c.leverage)}</td><td class="r" data-l="Yours">${cap >= c.safe ? '<span class="pos">✓ enough</span>' : cap >= c.byRisk ? '<span class="gold">only without a gap</span>' : `<span class="neg">${inr(c.safe - cap)} short</span>`}</td></tr>`).join('')}
+    </tbody></table></div>
+    <div class="faint" style="font-size:12px;margin-top:6px">With ${inr(cap)}, the widest stop that keeps 1 lot within ${risk}% (gap included) is <b>${pct(Math.max(0, (cap * risk / 100) / (units * price) - gap), 2, false)}</b> of the price.</div>`;
+}
+
 function bindSetup(form) {
+  const calc = document.getElementById('fu-calc');
+  if (calc) { calc.addEventListener('input', () => paintCalc(form)); form.addEventListener('input', () => paintCalc(form)); calc.addEventListener('toggle', () => paintCalc(form)); }
   let t = null;
   form.name.addEventListener('change', () => { clearTimeout(t); t = setTimeout(() => fillInstrument(form), 50); });
   form.addEventListener('submit', async (e) => {

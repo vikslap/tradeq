@@ -180,3 +180,21 @@ test('context at entry: with / against flips for shorts', async () => {
   assert.equal(sc.context.tagged, 2); assert.equal(sc.context.untagged, 1);
   assert.equal(sc.context.rows.find((r) => r.label === 'RS with you').net, 50);
 });
+
+test('capital for 1% risk: stop distance, gap allowance and margin floor', async () => {
+  const { capitalFor, gapStats, capitalNeeds } = await import('../public/futures.js');
+  // TCS-like: 175 units, ₹3,000, stop ₹60 away → 1 lot risks ₹10,500 → ₹10.5 lakh for 1%.
+  const c = capitalFor({ units: 175, entry: 3000, stop: 2940, riskPct: 1 });
+  assert.equal(c.byRisk, 1050000);
+  const g = capitalFor({ units: 175, entry: 3000, stop: 2940, riskPct: 1, gapPct: 0.01 }); // + ₹30 gap
+  assert.equal(Math.round(g.safe), 1575000);
+  // Tight stop: margin (20% × ₹5.25 lakh × 1.5 cushion) decides.
+  const m = capitalFor({ units: 175, entry: 3000, stop: 2995, riskPct: 1, marginPct: 0.2 });
+  assert.ok(m.marginBound); assert.equal(Math.round(m.safe), 157500);
+  const cs = Array.from({ length: 40 }, (_, i) => [i, 100 + (i % 5 === 0 ? 2 : 0), 102, 99, 100]);
+  const s = gapStats(cs);
+  assert.ok(s.gap95 >= 0.02 - 1e-9 && s.atrPct > 0);
+  const t = { side: 'LONG', qty: 350, lots: 2, entryPrice: 3000, initialStop: 2940, exits: [], net: 0, eq0: 600000, slip: 0 };
+  const out = capitalNeeds([{ name: 'TCS', exchange: 'NFO', acc: { capital: 600000, marginPct: 0.2, trades: [t] } }]);
+  assert.equal(out.groups[0].need, 1050000); assert.equal(out.fit, 0);
+});

@@ -466,3 +466,64 @@ function verdictOf(x) {
   if (notes.length) return { tone: 'mixed', title: 'You have an edge, but leverage is leaking', text: `The trades make ${pct(x.edge, 2)} per ₹ of position after costs, and your sizing turned that into ${inr(x.yours)} (vs ${inr(x.oneX)} with no leverage). But ${notes.join('; ')}.` };
   return { tone: 'good', title: 'Leverage is working for you', text: `The trades make ${pct(x.edge, 2)} per ₹ of position after costs, and leverage turned that into ${inr(x.yours)} vs ${inr(x.oneX)} with none — with a worst single trade of ${pct(-x.worstYours)} and no forced square-offs.` };
 }
+
+// ---------------------------------------------------------------------------
+// Capital needed to keep a trade's loss to your risk % (default 1%)
+// ---------------------------------------------------------------------------
+/**
+ * Capital so that `lots` lots lose only riskPct% at the stop. "Safe" also allows for the price
+ * opening past the stop by `gapPct` of the price (a typical bad overnight gap), and the account
+ * must still cover the margin with room to spare (cushion × margin).
+ */
+export function capitalFor({ units, entry, stop, lots = 1, riskPct = 1, gapPct = 0, marginPct = null, cushion = 1.5 }) {
+  if (!(units > 0) || !(entry > 0) || !(stop > 0) || stop === entry) return null;
+  const stopRisk = Math.abs(entry - stop) * units * lots;
+  const gapRisk = entry * gapPct * units * lots;
+  const byRisk = stopRisk / (riskPct / 100);
+  const safe = (stopRisk + gapRisk) / (riskPct / 100);
+  const margin = marginPct ? entry * units * lots * marginPct : null;
+  const byMargin = margin ? margin * cushion : 0;
+  return { stopRisk, gapRisk, byRisk, safe: Math.max(safe, byMargin), margin, marginBound: byMargin > safe, stopPct: Math.abs(entry - stop) / entry, leverage: (entry * units * lots) / Math.max(safe, byMargin) };
+}
+
+/**
+ * Gap and range facts from daily candles up to bar `i`: the 95th-percentile overnight gap
+ * (|open ÷ previous close − 1|) over the last `n` days, and ATR(14) as % of price.
+ */
+export function gapStats(candles, i = candles.length - 1, n = 250) {
+  const from = Math.max(1, i - n + 1);
+  const gaps = [];
+  for (let k = from; k <= i; k++) gaps.push(Math.abs(candles[k][1] / candles[k - 1][4] - 1));
+  gaps.sort((a, b) => a - b);
+  const q = (p) => (gaps.length ? gaps[Math.min(gaps.length - 1, Math.floor(p * gaps.length))] : null);
+  let atr = null;
+  if (i >= 14) {
+    let s = 0;
+    for (let k = i - 13; k <= i; k++) { const [, , h, l] = candles[k]; const pc = candles[k - 1][4]; s += Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc)); }
+    atr = s / 14 / candles[i][4];
+  }
+  return { gap95: q(0.95), gap99: q(0.99), gapMedian: q(0.5), atrPct: atr, days: gaps.length };
+}
+
+/**
+ * From your trades: the capital each would have needed for 1 lot to lose only riskPct% at the stop
+ * (plus any gap you actually suffered), grouped by underlying, and how many fit your capital.
+ */
+export function capitalNeeds(sessions, { riskPct = 1, capital = null } = {}) {
+  const rows = [];
+  for (const s of sessions) for (const t of s.acc?.trades || []) {
+    if (t.initialStop == null || !(t.lots > 0)) continue;
+    const units = t.qty / t.lots;
+    const perLotSlip = t.slip > 0 ? t.slip / (t.qty) * units : 0; // gap loss beyond the stop, per lot
+    const c = capitalFor({ units, entry: t.entryPrice, stop: t.initialStop, riskPct, marginPct: s.acc.marginPct });
+    if (!c) continue;
+    rows.push({ name: s.name, exchange: s.exchange, units, stopPct: c.stopPct, need: c.byRisk, needGap: (c.stopRisk + perLotSlip) / (riskPct / 100), margin: c.margin, cap: s.acc.capital });
+  }
+  const med = (a) => { if (!a.length) return null; const x = [...a].sort((p, q) => p - q); return x[Math.floor((x.length - 1) / 2)]; };
+  const pctile = (a, p) => { if (!a.length) return null; const x = [...a].sort((u, v) => u - v); return x[Math.min(x.length - 1, Math.ceil(p * x.length) - 1)]; };
+  const by = new Map();
+  for (const r of rows) { const k = `${r.exchange}:${r.name}`; if (!by.has(k)) by.set(k, []); by.get(k).push(r); }
+  const groups = [...by.values()].map((g) => ({ name: g[0].name, exchange: g[0].exchange, units: g[0].units, n: g.length, stopPct: med(g.map((r) => r.stopPct)), need: med(g.map((r) => r.need)), needMax: Math.max(...g.map((r) => r.needGap)), margin: med(g.map((r) => r.margin).filter(Boolean)) })).sort((a, b) => b.need - a.need);
+  const cap = capital ?? sessions[0]?.acc?.capital ?? null;
+  return { rows, groups, capital: cap, fit: cap ? rows.filter((r) => r.need <= cap).length : null, need90: pctile(rows.map((r) => r.needGap), 0.9), median: med(rows.map((r) => r.need)) };
+}
