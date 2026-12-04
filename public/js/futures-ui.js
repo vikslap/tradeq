@@ -76,7 +76,7 @@ function historyHtml() {
   return `<section class="card"><header class="card-h"><h3>Sessions</h3><span class="sub">${list.length}</span></header><div class="table-wrap"><table class="tbl fu-tbl"><thead><tr><th>Underlying</th><th>Started</th><th class="r">Trades</th><th class="r">Return</th><th class="r">Max drawdown</th><th class="r">Margin calls</th><th></th></tr></thead><tbody>
     ${list.map((s) => { const a = s.acc || {}; const hidden = s.blind && s.status === 'active'; const ret = a.capital ? ((a.curve?.at(-1)?.[1] ?? a.cash) / a.capital - 1) : null;
       return `<tr><td data-l="Underlying"><b>${hidden ? '🙈 Mystery' : esc(s.name)}</b> <small class="muted">${hidden ? '' : esc(s.exchange)}</small></td><td data-l="Started" class="faint">${hidden ? '—' : new Date(s.start).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}</td>
-        <td class="r num" data-l="Trades">${(a.trades || []).length}</td><td class="r num ${cls(ret)}" data-l="Return">${pct(ret)}</td><td class="r num neg" data-l="Max DD">${pct(a.maxDD)}</td><td class="r num" data-l="Margin calls">${a.calls || 0}${a.forced ? ` <span class="neg">(${a.forced} forced)</span>` : ''}</td>
+        <td class="r num" data-l="Trades">${(a.trades || []).length}</td><td class="r num ${cls(ret)}" data-l="Return">${pct(ret)}</td><td class="r num ${cls(a.maxDD)}" data-l="Max DD">${pct(a.maxDD)}</td><td class="r num" data-l="Margin calls">${a.calls || 0}${a.forced ? ` <span class="neg">(${a.forced} forced)</span>` : ''}</td>
         <td class="r"><button class="btn sm" data-fu="${s.status === 'active' ? 'resume' : 'review'}" data-id="${s.id}">${s.status === 'active' ? '▶ Resume' : 'Review'}</button> <button class="btn sm ghost" data-fu="delete" data-id="${s.id}" title="Delete">🗑</button></td></tr>`; }).join('')}
     </tbody></table></div></section>`;
 }
@@ -88,23 +88,27 @@ function scoreHtml() {
   const x = leverageScore(done);
   const tone = { good: 'pos', bad: 'neg', mixed: 'gold', wait: '' }[x.verdict.tone];
   const icon = { good: '✅', bad: '🚫', mixed: '⚠️', wait: '⏳' }[x.verdict.tone];
-  const row = (label, total, worst, note) => `<tr><td style="white-space:normal"><b>${label}</b><div class="faint" style="font-size:11.5px">${note}</div></td><td class="r num ${cls(total)}" data-l="Total">${inr(total, { sign: true })}</td><td class="r num neg" data-l="Worst trade">${pct(worst)}</td></tr>`;
+  const row = (label, total, worst, note) => `<tr><td style="white-space:normal"><b>${label}</b><div class="faint" style="font-size:11.5px">${note}</div></td><td class="r num ${cls(total)}" data-l="Total">${total == null ? '—' : inr(total, { sign: true })}</td><td class="r num ${cls(worst)}" data-l="Worst trade">${total == null ? '—' : pct(worst)}</td></tr>`;
+  const ruleNote = x.ruleSkipped
+    ? `<span class="gold">would have skipped ${x.ruleSkipped} of ${x.ruleTaken + x.ruleSkipped} trade${x.ruleTaken + x.ruleSkipped > 1 ? 's' : ''}: even 1 lot risked more than ${x.riskPct}% with those stops</span>${x.ruleTaken ? '' : ' — use closer stops, mini contracts or more capital'}`
+    : 'lots set by the stop so each trade risks your % — leverage is just the result';
   return `<section class="card fu-score" style="margin-bottom:16px"><header class="card-h"><h3>Is leverage working for you?</h3><span class="sub">${x.n} futures trade${x.n === 1 ? '' : 's'} · ${done.length} session${done.length === 1 ? '' : 's'}</span></header>
     <div class="fu-verdict ${x.verdict.tone}"><b class="${tone}">${icon} ${esc(x.verdict.title)}</b><div>${esc(x.verdict.text)}</div></div>
     <div class="kpis" style="margin:14px 0">
       ${[['Edge per ₹ of position', `<span class="${cls(x.edge)}">${pct(x.edge, 2)}</span>`, 'net P&L ÷ position value, after costs'],
         ['Avg leverage', lev(x.avgLev), `winners ${lev(x.levWin)} · losers ${lev(x.levLoss)}`],
         ['Win rate', x.winRate == null ? '—' : `${Math.round(x.winRate * 100)}%`, `${x.wins} of ${x.n}`],
-        ['Worst trade', `<span class="neg">${pct(x.worstYours)}</span>`, 'of the account, in one trade'],
+        ['Worst trade', `<span class="${cls(x.worstYours)}">${pct(x.worstYours)}</span>`, 'of the account, in one trade'],
+        ['Risk per trade', x.riskAvg == null ? '—' : `<span class="${x.riskAvg > x.riskPct / 100 * 1.05 ? 'neg' : 'pos'}">${pct(x.riskAvg, 2, false)}</span>`, x.riskAvg == null ? 'set stops to measure it' : `avg at the stop · max ${pct(x.riskMax, 2, false)} · rule ${x.riskPct}%`],
         ['Margin calls', `${x.calls}`, x.forced ? `<span class="neg">${x.forced} squared off</span>` : 'none forced'],
-        ['Max drawdown', `<span class="neg">${pct(x.maxDD)}</span>`, 'worst session, close to close']]
+        ['Max drawdown', `<span class="${cls(x.maxDD)}">${pct(x.maxDD)}</span>`, 'worst session, close to close']]
       .map(([k, v, s]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join('')}
     </div>
     <div class="grid-2" style="gap:16px;align-items:start">
       <div><h4 class="fu-h">Same trades, three sizes</h4><div class="table-wrap"><table class="tbl fu-tbl"><thead><tr><th>Sizing</th><th class="r">Total</th><th class="r" title="Worst single trade as % of the account at entry">Worst trade</th></tr></thead><tbody>
         ${row('Your sizing', x.yours, x.worstYours, `avg ${lev(x.avgLev)} leverage`)}
         ${row('No leverage (1×)', x.oneX, x.worstOneX, 'position value = account value')}
-        ${x.rule != null ? row('Your risk rule', x.rule, x.worstRule, 'lots set by the stop so each trade risks your % — leverage is just the result') : ''}
+        ${x.rule != null ? row(`Your ${x.riskPct}% risk rule`, x.ruleTaken ? x.rule : null, x.worstRule, ruleNote) : ''}
       </tbody></table></div><div class="faint" style="font-size:12px;margin-top:6px">Same entries, exits and costs per unit; only the size changes. If your sizing earns more than 1× without a much worse worst-trade, leverage is helping.</div></div>
       <div><h4 class="fu-h">Results by leverage</h4><div class="table-wrap"><table class="tbl fu-tbl"><thead><tr><th>Leverage</th><th class="r">Trades</th><th class="r">Win %</th><th class="r">Avg R</th><th class="r" title="Average P&L as % of the account at entry">Avg % of acct</th><th class="r">Net</th></tr></thead><tbody>
         ${x.buckets.map((b) => `<tr><td data-l="Leverage"><b>${b.label}</b></td><td class="r num" data-l="Trades">${b.n}</td><td class="r num" data-l="Win %">${b.winRate == null ? '—' : `${Math.round(b.winRate * 100)}%`}</td><td class="r num ${cls(b.avgR)}" data-l="Avg R">${rfmt(b.avgR)}</td><td class="r num ${cls(b.avgPct)}" data-l="Avg %">${pct(b.avgPct)}</td><td class="r num ${cls(b.net)}" data-l="Net">${inr(b.net, { sign: true })}</td></tr>`).join('')}
@@ -499,13 +503,13 @@ function openReview(s, data, { scroll = true } = {}) {
   const hold = a && z ? z[4] / a[1] - 1 : null;
   const root = document.getElementById('fu-root'); if (!root) return;
   root.innerHTML = `<section class="card" style="margin-bottom:16px"><header class="card-h"><h3>Review: ${esc(s.name)} FUT · ${esc(s.exchange)}</h3><span class="sub">${a ? fmtDay(a[0]) : ''} → ${z ? fmtDay(z[0]) : ''}</span><button class="btn sm" data-fu="back">← Back</button></header>
-    <div class="kpis" style="margin-bottom:14px">${[['Return on capital', `<span class="${cls(ret)}">${pct(ret)}</span>`, `${inr(A.capital)} → ${inr(endEq)}`], ['Max drawdown', `<span class="neg">${pct(A.maxDD)}</span>`, 'close to close'],
+    <div class="kpis" style="margin-bottom:14px">${[['Return on capital', `<span class="${cls(ret)}">${pct(ret)}</span>`, `${inr(A.capital)} → ${inr(endEq)}`], ['Max drawdown', `<span class="${cls(A.maxDD)}">${pct(A.maxDD)}</span>`, 'close to close'],
       ['Underlying', `<span class="${cls(hold)}">${pct(hold)}</span>`, 'buy & hold, no leverage'], ['Trades', (A.trades || []).length, `${A.calls || 0} margin call${A.calls === 1 ? '' : 's'}${A.forced ? `, ${A.forced} forced` : ''}`], ['Charges', inr(A.charges), 'incl. rollovers']]
       .map(([k, v, x]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${x}</div></div>`).join('')}</div>
     <div data-chart-wrap><div class="row wrap" style="margin-bottom:6px;gap:8px">${maChips(practiceMas(), 'data-fu-ema')}${drawToolbar()}<span class="faint" style="font-size:12px">Shift+click to measure</span></div><div id="fu-rchart" style="height:520px;position:relative"></div></div>
     ${(A.trades || []).length ? `<div class="table-wrap" style="margin-top:12px"><table class="tbl fu-tbl"><thead><tr><th>Side</th><th>Lots</th><th>Entry → exit</th><th>Exit</th><th class="r">Leverage</th><th class="r">Underlying</th><th class="r">Net</th><th class="r">% of acct</th><th class="r">R</th><th class="r" title="Worst open loss while you held, as % of the account at entry">Worst open</th></tr></thead><tbody>
       ${A.trades.map((t) => `<tr><td data-l="Side"><span class="side ${t.side}">${t.side}</span></td><td class="num" data-l="Lots">${nf0.format(t.lots)}${t.units?.length > 1 ? ` <small class="faint">(${t.units.length - 1} add${t.units.length > 2 ? 's' : ''})</small>` : ''}</td><td class="num" data-l="Prices">${nf2.format(t.entryPrice)} → ${nf2.format(t.exitPrice)}</td><td class="faint" data-l="Exit">${esc(t.exitReason)}${t.calls ? ` · ⚠${t.calls}` : ''}${t.rolls ? ` · 🔁${t.rolls}` : ''}</td>
-        <td class="r num ${levTone(t.peakLev)}" data-l="Leverage">${lev(t.peakLev)}</td><td class="r num ${cls(t.move)}" data-l="Underlying">${pct(t.move, 2)}</td><td class="r num ${cls(t.net)}" data-l="Net">${inr(t.net, { sign: true })}</td><td class="r num ${cls(t.net)}" data-l="% of acct">${pct(t.net / t.eq0)}</td><td class="r num ${cls(t.r)}" data-l="R">${rfmt(t.r)}</td><td class="r num neg" data-l="Worst open">${pct(t.worstPct)}</td></tr>`).join('')}
+        <td class="r num ${levTone(t.peakLev)}" data-l="Leverage">${lev(t.peakLev)}</td><td class="r num ${cls(t.move)}" data-l="Underlying">${pct(t.move, 2)}</td><td class="r num ${cls(t.net)}" data-l="Net">${inr(t.net, { sign: true })}</td><td class="r num ${cls(t.net)}" data-l="% of acct">${pct(t.net / t.eq0)}</td><td class="r num ${cls(t.r)}" data-l="R">${rfmt(t.r)}</td><td class="r num ${cls(t.worstPct)}" data-l="Worst open">${pct(t.worstPct)}</td></tr>`).join('')}
     </tbody></table></div><div class="faint" style="font-size:12px;margin-top:6px">Underlying = the price move you caught on the first lot; % of acct = what leverage made of it.</div>` : '<div class="empty-sm" style="margin-top:12px">No trades taken.</div>'}
   </section>`;
   const C = { text: css('--muted'), border: css('--border'), green: css('--green'), red: css('--red'), accent: css('--accent'), gold: css('--gold') };

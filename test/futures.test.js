@@ -133,3 +133,12 @@ test('entry checks for limit / SL', () => {
   assert.match(checkEntry(A, { side: 'LONG', lots: 1, type: 'LIMIT', price: 19900, stop: 19950 }, 20000), /below your entry/);
   assert.equal(checkEntry(A, { side: 'SHORT', lots: 1, type: 'SL', price: 19900, stop: 20100 }, 20000), null);
 });
+
+test('scorecard: risk rule skips trades where even 1 lot risks too much; risk per trade measured', () => {
+  // ₹1 lakh account, lot 50, stop ₹30 away → 1 lot risks ₹1,500 = 1.5% > 1% rule.
+  const t = { side: 'LONG', qty: 50, lots: 1, entryPrice: 1000, initialStop: 970, risk: 1500, exits: [{ qty: 50, price: 1040, pnl: 2000 }], charges: 0, net: 2000, gross: 2000, eq0: 100000, peakLev: 0.5, entryLev: 0.5, r: 1.33, forced: false };
+  const sc = leverageScore([{ acc: { trades: [t, t, t, t, t], calls: 0, maxDD: 0, riskPct: 1 } }]);
+  assert.equal(sc.ruleSkipped, 5); assert.equal(sc.ruleTaken, 0);
+  assert.ok(Math.abs(sc.riskAvg - 0.015) < 1e-9);
+  assert.equal(sc.verdict.tone, 'mixed'); assert.match(sc.verdict.text, /risked 1\.5%/);
+});

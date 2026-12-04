@@ -336,6 +336,11 @@ export function leverageScore(sessions) {
     levWin: avg(wins, (t) => t.peakLev), levLoss: avg(losses, (t) => t.peakLev), avgLev: avg(trades, (t) => t.peakLev),
     net: sum((t) => t.net), charges: sum((t) => t.charges), gross: sum((t) => t.gross),
     yours: tot('yours'), oneX: tot('oneX'), rule: sized.some((x) => x.rule != null) ? tot('rule') : null,
+    // Your risk rule: trades it would have skipped (even 1 lot risked more than your %), and those it couldn't size (no stop).
+    ruleTaken: sized.filter((x) => x.riskLots > 0).length, ruleSkipped: sized.filter((x) => x.riskLots === 0).length,
+    // What each trade really risked at the stop (first lots, vs the account at entry).
+    riskAvg: avg(trades.filter((t) => t.risk != null), (t) => t.risk / t.eq0), riskMax: Math.max(0, ...trades.filter((t) => t.risk != null).map((t) => t.risk / t.eq0)) || null,
+    riskPct: sessions[0]?.acc?.riskPct ?? 1,
     worstYours: worst('yours'), worstOneX: worst('oneX'), worstRule: worst('rule'),
     calls: sessions.reduce((a, s) => a + (s.acc?.calls || 0), 0), forced: trades.filter((t) => t.forced).length,
     gapLosses: trades.filter((t) => t.r != null && t.r < -1.2).length, noStop: trades.filter((t) => t.initialStop == null).length,
@@ -355,6 +360,7 @@ function verdictOf(x) {
   if (x.forced) notes.push(`${x.forced} trade${x.forced > 1 ? 's were' : ' was'} squared off on a margin call`);
   if (x.worstYours < -0.05) notes.push(`your worst trade cost ${pct(-x.worstYours)} of the account in one go`);
   if (x.gapLosses) notes.push(`${x.gapLosses} loss${x.gapLosses > 1 ? 'es' : ''} went past 1.2R (gaps through the stop)`);
+  if (x.riskAvg != null && x.riskAvg > (x.riskPct / 100) * 1.25) notes.push(`your trades risked ${pct(x.riskAvg)} of the account on average at the stop, vs your ${x.riskPct}% rule`);
   if (x.noStop) notes.push(`${x.noStop} trade${x.noStop > 1 ? 's had' : ' had'} no stop`);
   if (x.edge <= 0) return { tone: 'bad', title: 'Leverage is hurting you', text: `Your trades lose on the underlying (${pct(x.edge)} per ₹ of position, after costs), and leverage multiplies that: ${inr(x.yours)} with your sizing vs ${inr(x.oneX)} with no leverage. Fix the entries and exits first; leverage only magnifies an edge you already have.${notes.length ? ` Also: ${notes.join('; ')}.` : ''}` };
   if (notes.length) return { tone: 'mixed', title: 'You have an edge, but leverage is leaking', text: `The trades make ${pct(x.edge)} per ₹ of position after costs, and your sizing turned that into ${inr(x.yours)} (vs ${inr(x.oneX)} with no leverage). But ${notes.join('; ')}.` };
