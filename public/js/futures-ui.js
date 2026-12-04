@@ -9,6 +9,7 @@ import { addPriceSeries } from '../chartstyle.js';
 import { emaValues } from '../exitlab.js';
 import { maColor, maChips, practiceMas, setPracticeMas, MA_PERIODS } from '../mastyle.js';
 import { attachDrawings, drawToolbar } from '../drawing.js';
+import { rsLine, rsReadout, breadthOn, breadthValue, BREADTH_VIEWS, istDate } from '../market.js';
 import { createChart, LineSeries, HistogramSeries, LineStyle, CrosshairMode, createSeriesMarkers } from '../vendor/lightweight-charts.mjs';
 import {
   FUT_CATALOG, catalogOf, defaultMargin, randomFutStart, newAccount, stepFut, closeOut, equityAt, usedMargin, freeMargin, leverageAt,
@@ -117,7 +118,8 @@ function gameShell() {
     <section class="card" style="padding:12px" data-chart-wrap><div class="row wrap" style="justify-content:space-between;margin-bottom:8px;gap:8px">
       <div class="row wrap" style="gap:8px"><b id="fu-title"></b><span class="pill">Daily</span><span class="pill" id="fu-lot"></span>${maChips(practiceMas(), 'data-fu-ema')}${drawToolbar()}</div><span class="muted mono" id="fu-date"></span></div>
       <div id="fu-call"></div>
-      <div id="fu-chart" style="height:600px"></div>
+      <div id="fu-mkt" class="mkt-strip"></div>
+      <div id="fu-chart" style="height:660px"></div>
       <div class="row wrap" style="margin-top:10px;gap:8px">
         <button class="btn" data-fu="next" title="Next day — → or Space">▶ Next day <kbd>→</kbd></button>
         <button class="btn" data-fu="skip" data-n="5" title="5 days — Shift + →. Stops early on a fill or margin call">⏭ +5 days <kbd>⇧→</kbd></button>
@@ -151,9 +153,22 @@ function buildChart() {
   F.vol = F.chart.addSeries(HistogramSeries, { priceScaleId: 'v', priceFormat: { type: 'volume' }, lastValueVisible: false, priceLineVisible: false });
   F.chart.priceScale('v').applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
   F.emas = practiceMas().map((n) => ({ n, v: emaValues(F.data.candles, n), s: F.chart.addSeries(LineSeries, { color: maColor(n), lineWidth: n === 200 ? 2 : 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }) }));
+  // Market context panes (as in the chart replay): relative strength vs Nifty 50, then breadth.
+  let pane = 1;
+  F.rsAll = F.data.bench?.length ? rsLine(F.data.candles, F.data.bench) : null;
+  F.rsS = F.rsAll ? F.chart.addSeries(LineSeries, { color: C.gold, lineWidth: 2, priceLineVisible: false, lastValueVisible: true, title: 'RS', priceFormat: { type: 'price', precision: 1, minMove: 0.1 } }, pane++) : null;
+  F.brAll = breadthBars();
+  F.brS = !F.brAll ? null : F.brAll.kind === 'line'
+    ? F.chart.addSeries(LineSeries, { color: '#22c55e', lineWidth: 2, priceLineVisible: false, lastValueVisible: true, title: F.brAll.label, priceFormat: { type: 'price', precision: 0, minMove: 1 } }, pane++)
+    : F.chart.addSeries(HistogramSeries, { priceLineVisible: false, lastValueVisible: true, title: F.brAll.label, priceFormat: { type: 'price', precision: 0, minMove: 1 } }, pane++);
+  if (F.brS && ['pct50', 'pct200'].includes(F.brAll.view)) for (const [p, col] of [[80, C.red], [50, C.text], [20, C.green]]) F.brS.createPriceLine({ price: p, color: col, lineWidth: 1, lineStyle: 2, axisLabelVisible: false });
+  if (F.brS && F.brAll.view === 'mcclellan') F.brS.createPriceLine({ price: 0, color: C.text, lineWidth: 1, lineStyle: 2, axisLabelVisible: false });
   // Account value in its own pane: this is where leverage shows.
-  F.eq = F.chart.addSeries(LineSeries, { color: C.accent, lineWidth: 2, priceLineVisible: false, lastValueVisible: true, title: 'Account', priceFormat: { type: 'price', precision: 0, minMove: 1 } }, 1);
-  const panes = F.chart.panes(); if (panes[1]) panes[1].setHeight(130);
+  F.eq = F.chart.addSeries(LineSeries, { color: C.accent, lineWidth: 2, priceLineVisible: false, lastValueVisible: true, title: 'Account', priceFormat: { type: 'price', precision: 0, minMove: 1 } }, pane);
+  const panes = F.chart.panes();
+  // Price gets most of the room; each context pane and the account pane a slice.
+  panes[0]?.setStretchFactor?.(panes.length > 2 ? 4 : 5);
+  for (let k = 1; k < panes.length; k++) panes[k].setStretchFactor?.(1);
   F.markers = createSeriesMarkers(F.series, []);
   F.lines = [];
   F.eqLine = F.eq.createPriceLine({ price: F.A.capital, color: C.text, lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: false, title: 'start' });
@@ -169,7 +184,10 @@ function setChartData(fit = false) {
   F.series.setData(vis.map((c) => ({ time: toTime(c[0]), open: c[1], high: c[2], low: c[3], close: c[4] })));
   F.vol.setData(vis.map((c) => ({ time: toTime(c[0]), value: c[5] || 0, color: c[4] >= c[1] ? 'rgba(34,197,94,.35)' : 'rgba(239,68,68,.35)' })));
   for (const e of F.emas) e.s.setData(vis.map((c, i) => (e.v[i] == null ? { time: toTime(c[0]) } : { time: toTime(c[0]), value: e.v[i] })));
-  F.eq.setData((F.A.curve || []).filter(([t]) => t <= cs[F.cursor][0]).map(([t, v]) => ({ time: toTime(t), value: v })));
+  if (F.rsS) F.rsS.setData(vis.map((c, i) => (F.rsAll[i] != null ? { time: toTime(c[0]), value: F.rsAll[i] } : { time: toTime(c[0]) })));
+  if (F.brS) F.brS.setData(vis.map((c) => brPoint(c)));
+  const curve = (F.A.curve || []).filter(([t]) => t <= cs[F.cursor][0]);
+  F.eq.setData((curve.length ? curve : [[cs[F.cursor][0], F.A.capital]]).map(([t, v]) => ({ time: toTime(t), value: v })));
   overlays();
   if (fit) F.chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 120), to: n + 8 });
 }
@@ -207,6 +225,7 @@ function paint() {
   document.getElementById('fu-title').textContent = blind() ? '🙈 Mystery future' : `${F.s.name} FUT · ${F.s.exchange}`;
   document.getElementById('fu-date').textContent = blind() ? (F.cursor < F.s.startIndex ? 'Before day 1' : `Day ${F.cursor - F.s.startIndex + 1}`) : fmtDay(c[0]);
   document.getElementById('fu-lot').textContent = `1 lot = ${nf0.format(A.units)} units · margin ${(A.marginPct * 100).toFixed(1)}%`;
+  paintMarket();
   document.getElementById('fu-left').textContent = `${F.data.candles.length - 1 - F.cursor} days left`;
   const eq = equityAt(A, px); const used = usedMargin(A, px); const L = leverageAt(A, px);
   const ret = eq / A.capital - 1; const dd = A.peak > 0 ? eq / A.peak - 1 : 0;
@@ -329,6 +348,47 @@ function bindTicket() {
   });
 }
 
+// ---------- market context: relative strength + breadth ----------
+const LINE_VIEWS = new Set(['pct50', 'pct200', 'adline']);
+const breadthView = () => { try { const v = localStorage.getItem('tq-breadth-view'); return BREADTH_VIEWS.some(([k]) => k === v) ? v : 'pct50'; } catch { return 'pct50'; } };
+const isNse = () => F.s.exchange !== 'MCX';
+function breadthBars() {
+  const b = S.breadth;
+  if (!isNse() || !b?.dates?.length) return null;
+  const view = breadthView();
+  return { view, label: `N500 ${BREADTH_VIEWS.find(([k]) => k === view)[1]}`, kind: LINE_VIEWS.has(view) ? 'line' : 'hist', at: (c) => breadthValue(b, view, istDate(c[0])) };
+}
+function brPoint(c) {
+  const t = toTime(c[0]); const v = F.brAll?.at(c);
+  if (v == null) return { time: t };
+  return F.brAll.kind === 'line' ? { time: t, value: v } : { time: t, value: v, color: v >= 0 ? 'rgba(34,197,94,.55)' : 'rgba(244,80,107,.55)' };
+}
+const pctTxt = (v) => `${v >= 0 ? '+' : ''}${(v * 100).toFixed(1)}%`;
+function paintMarket() {
+  const el = document.getElementById('fu-mkt'); if (!el) return;
+  const c = F.data.candles[F.cursor]; if (!c) { el.innerHTML = ''; return; }
+  if (!isNse()) { el.innerHTML = '<span class="faint">💪 Relative strength and 📊 breadth are for NSE futures. For commodities, the Market page has DXY, Brent, gold and USDINR.</span>'; return; }
+  const parts = [];
+  if (F.s.name === 'NIFTY') parts.push('<span class="faint">💪 This is the Nifty itself — breadth below shows how many stocks are joining the move.</span>');
+  else {
+    const rs = F.data.bench?.length ? rsReadout(F.data.candles, F.data.bench, F.cursor, 20) : null;
+    if (rs) {
+      const tag = rs.atHigh ? ' · <b class="pos">RS at 50-bar high</b>' : rs.atLow ? ' · <b class="neg">RS at 50-bar low</b>' : '';
+      parts.push(`<span title="Relative strength: this future's move vs the Nifty 50 over the last ${rs.bars} days">💪 RS vs Nifty 50 (${rs.bars} days): ${blind() ? 'this' : esc(F.s.name)} <b class="${rs.stockPct >= 0 ? 'pos' : 'neg'}">${pctTxt(rs.stockPct)}</b> · Nifty <b>${pctTxt(rs.benchPct)}</b> → <b class="${rs.edge >= 0 ? 'pos' : 'neg'}">${rs.edge >= 0 ? 'outperforming' : 'underperforming'}</b>${tag}</span>`);
+    } else parts.push('<span class="faint">💪 RS: Nifty 50 data unavailable for this chart</span>');
+  }
+  const b = S.breadth;
+  if (b?.dates?.length) {
+    const x = breadthOn(b, istDate(c[0]));
+    if (x) parts.push(`<span title="This day across the Nifty 500">📊 Nifty 500${blind() ? '' : ` ${new Date(Date.parse(x.date)).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}`}: <b class="pos">${x.adv}↑</b> / <b class="neg">${x.dec}↓</b>${x.pct50 != null ? ` · ${Math.round(x.pct50 * 100)}% > 50-DMA` : ''}${x.pct200 != null ? ` · ${Math.round(x.pct200 * 100)}% > 200-DMA` : ''}</span>`);
+    else parts.push('<span class="faint">📊 No Nifty 500 breadth for this date — build more years in Settings</span>');
+    const view = breadthView(); const v = breadthValue(b, view, istDate(c[0]));
+    const hint = { pct50: v == null ? '' : v >= 80 ? ' (stretched)' : v <= 20 ? ' (washed out)' : '', pct200: v == null ? '' : v >= 60 ? ' (healthy)' : v <= 40 ? ' (weak)' : '', mcclellan: v == null ? '' : v >= 0 ? ' (breadth momentum up)' : ' (breadth momentum down)' }[view] || '';
+    parts.push(`<label class="row" style="gap:6px">Pane: <select class="input sm-select" data-fu-breadth>${BREADTH_VIEWS.map(([k, l]) => `<option value="${k}" ${k === view ? 'selected' : ''}>${l}</option>`).join('')}</select>${v != null && view !== 'adline' ? `<b>${view.startsWith('pct') ? `${Math.round(v)}%` : Math.round(v)}${hint}</b>` : ''}</label>`);
+  } else parts.push('<span class="faint">📊 Breadth: build it once in <a href="#/settings">Settings → Market breadth</a></span>');
+  el.innerHTML = parts.join('');
+}
+
 // ---------- stepping ----------
 function stepOnce() {
   if (F.cursor + 1 >= F.data.candles.length) { finish(); return false; }
@@ -348,12 +408,25 @@ function step(n = 1) {
 }
 
 let saveT = null;
+const body = () => ({ acc: F.A, cursor: F.cursor, orders: F.orders, log: F.log, ...(F.s.status === 'done' ? { status: 'done' } : {}) });
+// Leaving or hiding the page: send the unsaved step now (keepalive survives the page closing).
+function flush() {
+  if (!saveT || !F) return;
+  clearTimeout(saveT); saveT = null;
+  try { fetch(`/api/futures/sessions/${F.s.id}`, { method: 'PUT', keepalive: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body(), log: (F.log || []).slice(-80) }) }); } catch { /* best effort (keepalive bodies are capped at 64 KB) */ }
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', flush);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flush(); });
+  window.addEventListener('hashchange', flush);
+}
 function save(now = false) {
-  clearTimeout(saveT);
+  clearTimeout(saveT); saveT = null;
   const go = async () => {
     if (!F) return;
     try {
-      const s = await api(`/api/futures/sessions/${F.s.id}`, { method: 'PUT', body: { acc: F.A, cursor: F.cursor, orders: F.orders, log: F.log, ...(F.s.status === 'done' ? { status: 'done' } : {}) } });
+      saveT = null;
+      const s = await api(`/api/futures/sessions/${F.s.id}`, { method: 'PUT', body: body() });
       const list = sessions(); const k = list.findIndex((x) => x.id === s.id); if (k >= 0) list[k] = s;
     } catch (e) { toast(esc(e.message), 'err'); }
   };
@@ -527,6 +600,10 @@ function redrawCharts() {
   if (REV && host) openReview(REV.s, REV.data, { scroll: false });
 }
 function onChange(e) {
+  if (e.target.matches?.('[data-fu-breadth]')) {
+    try { localStorage.setItem('tq-breadth-view', e.target.value); } catch { /* private mode */ }
+    return redrawCharts();
+  }
   const n = +e.target.dataset?.fuEma; if (!n || !document.getElementById('fu-root')) return;
   const on = practiceMas();
   setPracticeMas(MA_PERIODS.filter((x) => (x === n ? e.target.checked : on.includes(x))));
@@ -544,7 +621,10 @@ export function mountFutures() {
   const form = document.getElementById('fu-setup');
   if (form) { bindSetup(form); loadNames(); if (form.name.value && !form.units.value) fillInstrument(form, { quiet: true }); }
   const sc = document.getElementById('fu-score'); if (sc) sc.innerHTML = scoreHtml();
-  if (F && F.s.status === 'active' && document.getElementById('fu-chart')) { buildChart(); paint(); }
+  if (F && F.s.status === 'active' && document.getElementById('fu-chart')) {
+    buildChart(); paint();
+    if (!S.breadth && isNse()) import('./breadth.js').then((m) => m.loadBreadth()).then(() => { if (F && document.getElementById('fu-chart') && S.breadth) { buildChart(); paint(); } }).catch(() => {});
+  }
 }
 
 async function onClick(e) {
