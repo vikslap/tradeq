@@ -142,3 +142,41 @@ test('scorecard: risk rule skips trades where even 1 lot risks too much; risk pe
   assert.ok(Math.abs(sc.riskAvg - 0.015) < 1e-9);
   assert.equal(sc.verdict.tone, 'mixed'); assert.match(sc.verdict.text, /risked 1\.5%/);
 });
+
+test('gap through the stop records the extra loss beyond it; margin cushion tracked', async () => {
+  const { stepFut: step } = await import('../public/futures.js');
+  let A = acc();
+  A = step(A, bar(0, 20000, 20100, 19950, 20050), 0, { entry: { side: 'LONG', lots: 2, stop: 19800 } }).A;
+  const r = step(A, bar(1, 19700, 19750, 19600, 19650), 1, {});
+  const t = r.A.trades[0];
+  assert.equal(t.exitReason, 'Stop (gap)');
+  assert.equal(t.slip, 100 * 100); // opened 100 below the stop × 100 units
+  assert.ok(t.minCover > 1 && t.minCover < 3);
+});
+
+test('payoff, Kelly-based affordable leverage and losing-streak table', async () => {
+  const { leverageScore: score, maxLossStreak, expectedStreak } = await import('../public/futures.js');
+  // 10 trades: 6 wins of +2R, 4 losses of −1R; stop 2% away; 2× leverage; risk ₹1,000 on ₹1 lakh.
+  const mk = (r, k) => ({ side: 'LONG', qty: 100, lots: 1, entryPrice: 1000, initialStop: 980, stopPct: 0.02, risk: 2000, exits: [{ qty: 100, price: 1000 + r * 20, pnl: r * 2000 }], charges: 0, net: r * 2000, gross: r * 2000, eq0: 100000, peakLev: 1, entryLev: 1, r, forced: false, exitTime: `2024-01-${String(k + 1).padStart(2, '0')}` });
+  const rs = [2, -1, -1, 2, 2, -1, 2, -1, 2, 2];
+  const sc = score([{ acc: { trades: rs.map(mk), calls: 0, maxDD: 0, riskPct: 1 } }]);
+  assert.equal(sc.avgWinR, 2); assert.equal(sc.avgLossR, -1); assert.equal(sc.payoff, 2);
+  assert.ok(Math.abs(sc.kelly - (0.6 - 0.4 / 2)) < 1e-9); // 0.4 → half-Kelly 20% risk
+  assert.ok(Math.abs(sc.levAfford - 0.2 / 0.02) < 1e-9);
+  assert.equal(sc.profitFactor, 24000 / 8000);
+  assert.equal(maxLossStreak(rs.map(mk)), 2);
+  assert.equal(expectedStreak(0.5, 64), 6);
+  const two = sc.streakTable.find((x) => x.lev === 2);
+  assert.ok(two.dd > sc.streakTable.find((x) => x.lev === 1).dd);
+});
+
+test('context at entry: with / against flips for shorts', async () => {
+  const { contextOf, leverageScore: score } = await import('../public/futures.js');
+  assert.deepEqual(contextOf({ side: 'LONG', ctx: { rs: 0.02, net10: 40 } }), { rs: 'with', br: 'with' });
+  assert.deepEqual(contextOf({ side: 'SHORT', ctx: { rs: 0.02, net10: -40 } }), { rs: 'against', br: 'with' });
+  assert.deepEqual(contextOf({ side: 'LONG', ctx: { rs: null, net10: null, pct50: 40 } }), { rs: null, br: 'against' });
+  const t = (net, ctx) => ({ side: 'LONG', qty: 1, lots: 1, entryPrice: 100, exits: [{ qty: 1, price: 100, pnl: net }], charges: 0, net, gross: net, eq0: 1000, peakLev: 1, r: null, ctx });
+  const sc = score([{ acc: { trades: [t(50, { rs: 0.1, net10: 5 }), t(-20, { rs: -0.1, net10: 5 }), t(10, null)], calls: 0, maxDD: 0, riskPct: 1 } }]);
+  assert.equal(sc.context.tagged, 2); assert.equal(sc.context.untagged, 1);
+  assert.equal(sc.context.rows.find((r) => r.label === 'RS with you').net, 50);
+});

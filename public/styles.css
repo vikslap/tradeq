@@ -866,3 +866,5 @@ details.rc-more > section.card { box-shadow: none; border: 0; padding: 0; margin
   .fu-tbl td:not([data-l]) { grid-column: 1 / -1; }
   .fu-tbl td[data-l]::before { content: attr(data-l); display: block; font: 600 10px/1.3 var(--sans, inherit); color: var(--faint); text-transform: uppercase; letter-spacing: .04em; }
 }
+.pill.pos { color: var(--green); background: color-mix(in srgb, var(--green) 14%, transparent); }
+.pill.neg { color: var(--red); background: color-mix(in srgb, var(--red) 14%, transparent); }

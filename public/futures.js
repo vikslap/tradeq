@@ -136,6 +136,8 @@ export function stepFut(A0, bar, i, orders = {}) {
     // r: result of exitPart / stepBar. Book each sale and its charges; finish the trade when flat.
     for (const part of r.parts || (r.part ? [r.part] : [])) {
       const value = part.price * part.qty;
+      // Gap through the stop: what you lost beyond the stop price.
+      if (/^Stop \(gap\)/.test(part.reason) && A.pos.stop != null) A.pos.slip = (A.pos.slip || 0) + Math.max(0, (A.pos.stop - part.price) * dirOf(A.pos.side) * part.qty);
       A.cash += part.pnl;
       const x = chargeOf(A.exchange, closeSide(), value); A.cash -= x; A.charges += x;
       A.pos.chg = (A.pos.chg || 0) + x; A.pos.turn = (A.pos.turn || 0) + value;
@@ -143,7 +145,7 @@ export function stepFut(A0, bar, i, orders = {}) {
     }
     if (r.closed) {
       // r.closed was built before this sale's charges were added: take the running totals from A.pos.
-      A.trades.push(finishTrade(A, { ...r.closed, chg: A.pos.chg, turn: A.pos.turn, ...extra }));
+      A.trades.push(finishTrade(A, { ...r.closed, chg: A.pos.chg, turn: A.pos.turn, slip: A.pos.slip, ...extra }));
       A.pos = null;
     } else if (r.position) A.pos = { ...A.pos, ...r.position, chg: A.pos.chg, turn: A.pos.turn };
   };
@@ -241,7 +243,10 @@ export function stepFut(A0, bar, i, orders = {}) {
   // 7) Close: mark to market, worst point of the day, margin check, equity curve.
   if (A.pos) {
     const d = dirOf(A.pos.side);
-    A.pos.minEq = Math.min(A.pos.minEq ?? A.pos.eq0, equityAt(A, d > 0 ? l : h));
+    const worstPx = d > 0 ? l : h;
+    A.pos.minEq = Math.min(A.pos.minEq ?? A.pos.eq0, equityAt(A, worstPx));
+    // Margin cushion: account ÷ required margin at the day's worst price (below 1 = margin call).
+    A.pos.minCover = Math.min(A.pos.minCover ?? Infinity, equityAt(A, worstPx) / marginFor(A, A.pos.qty, worstPx));
     A.pos.peakNotional = Math.max(A.pos.peakNotional || 0, A.pos.qty * c);
     const eq = equityAt(A, c); const req = marginFor(A, A.pos.qty, c);
     if (eq < req) {
@@ -291,6 +296,8 @@ function finishTrade(A, t) {
     entryLev: entryNotional / t.eq0, peakLev: (t.peakNotional || entryNotional) / t.eq0,
     move: perUnit / first.price, risk, r: risk ? net / risk : null,
     worstPct: t.minEq != null ? t.minEq / t.eq0 - 1 : null, calls: t.calls || 0, forced: !!t.forced, rolls: t.rolls || 0,
+    slip: r2(t.slip || 0), minCover: Number.isFinite(t.minCover) ? t.minCover : null, ctx: t.ctx ?? null,
+    stopPct: t.initialStop != null ? Math.abs(first.price - t.initialStop) / first.price : null,
   };
 }
 
@@ -347,12 +354,103 @@ export function leverageScore(sessions) {
     maxDD: Math.min(0, ...sessions.map((s) => s.acc?.maxDD || 0)),
     buckets, trades: sized,
   };
+  Object.assign(out, payoffStats(trades));
+  out.payoffR = out.payoff;
+  Object.assign(out, affordStats(trades, out), gapCushion(trades), { context: contextTable(trades) });
   out.verdict = verdictOf(out);
   return out;
 }
 
+// ---------- 2) expectancy & payoff ----------
+function payoffStats(trades) {
+  const withR = trades.filter((t) => t.r != null);
+  const wR = withR.filter((t) => t.r > 0); const lR = withR.filter((t) => t.r <= 0);
+  const mean = (a, f) => (a.length ? a.reduce((x, t) => x + f(t), 0) / a.length : null);
+  const won = trades.filter((t) => t.net > 0).reduce((a, t) => a + t.net, 0);
+  const lost = -trades.filter((t) => t.net <= 0).reduce((a, t) => a + t.net, 0);
+  const avgWinR = mean(wR, (t) => t.r); const avgLossR = mean(lR, (t) => t.r);
+  return {
+    avgWinR, avgLossR, payoff: avgWinR != null && avgLossR ? avgWinR / Math.abs(avgLossR) : null,
+    expR: mean(withR, (t) => t.r), expPct: mean(trades, (t) => t.net / t.eq0), expInr: mean(trades, (t) => t.net),
+    profitFactor: lost > 0 ? won / lost : won > 0 ? Infinity : null, rCount: withR.length,
+  };
+}
+
+// ---------- 3) how much leverage can you afford? ----------
+/** Longest run of losses, in exit order. */
+export function maxLossStreak(trades) {
+  let run = 0; let best = 0;
+  for (const t of [...trades].sort((a, b) => String(a.exitTime).localeCompare(String(b.exitTime)))) { run = t.net <= 0 ? run + 1 : 0; best = Math.max(best, run); }
+  return best;
+}
+/** The longest losing streak to expect over `n` trades with loss rate q (≈ ln n ÷ ln(1/q)). */
+export const expectedStreak = (q, n = 50) => (q > 0 && q < 1 ? Math.max(1, Math.round(Math.log(n) / Math.log(1 / q))) : q >= 1 ? n : 0);
+/**
+ * Kelly: the share of capital to risk per trade that grows the account fastest, given your win
+ * rate and payoff (W − (1−W) ÷ payoff). Half-Kelly is the usual safe ceiling. With your usual stop
+ * distance it becomes a leverage figure: risk% ÷ stop% = position value ÷ account.
+ */
+function affordStats(trades, x) {
+  const n = trades.length; const W = x.winRate;
+  const kelly = W != null && x.payoffR > 0 ? W - (1 - W) / x.payoffR : null;
+  const stops = trades.filter((t) => t.stopPct > 0);
+  const stopPct = stops.length ? stops.reduce((a, t) => a + t.stopPct, 0) / stops.length : null;
+  const half = kelly != null ? Math.max(0, kelly / 2) : null;
+  const losers = trades.filter((t) => t.net <= 0 && t.peakLev > 0);
+  // Loss per trade as % of the account per 1× of leverage, so it scales to any leverage.
+  const lossPerLev = losers.length ? losers.reduce((a, t) => a + (-t.net / t.eq0) / t.peakLev, 0) / losers.length : null;
+  const streak = maxLossStreak(trades); const expStreak = expectedStreak(n ? 1 - (W ?? 0) : 0, 50);
+  const K = Math.max(streak, expStreak);
+  const levels = [...new Set([x.avgLev ? Math.round(x.avgLev * 10) / 10 : null, 1, 2, 3, 5].filter((v) => v > 0))].sort((a, b) => a - b);
+  const streakTable = lossPerLev != null && K > 0 ? levels.map((L) => ({ lev: L, yours: x.avgLev != null && Math.abs(L - Math.round(x.avgLev * 10) / 10) < 1e-9, dd: 1 - Math.max(0, 1 - L * lossPerLev) ** K })) : [];
+  return { kelly, halfKelly: half, stopPct, levAfford: half != null && stopPct ? half / stopPct : null, streak, expStreak, streakLen: K, lossPerLev, streakTable };
+}
+
+// ---------- 4) gaps and 5) margin cushion ----------
+function gapCushion(trades) {
+  const gaps = trades.filter((t) => t.slip > 0);
+  const cov = trades.filter((t) => t.minCover != null);
+  return {
+    gapTrades: gaps.length, slipInr: gaps.reduce((a, t) => a + t.slip, 0), slipPct: gaps.reduce((a, t) => a + t.slip / t.eq0, 0),
+    worstSlipPct: gaps.length ? Math.max(...gaps.map((t) => t.slip / t.eq0)) : 0,
+    minCover: cov.length ? Math.min(...cov.map((t) => t.minCover)) : null, nearCalls: cov.filter((t) => t.minCover < 1.25).length, coverTracked: cov.length,
+  };
+}
+
+// ---------- 1) market context at entry ----------
+/**
+ * Was the market with you when you entered? ctx is tagged from the day before the entry (what
+ * you could see): rs = your future's 20-day move minus the Nifty's; breadth from the rolling
+ * 10-day net A/D (falls back to % above the 50-DMA). For a short, "with you" flips.
+ */
+export function contextOf(t) {
+  const c = t.ctx; if (!c) return { rs: null, br: null };
+  const d = t.side === 'SHORT' ? -1 : 1;
+  const rs = c.rs == null ? null : c.rs * d > 0 ? 'with' : 'against';
+  const b = c.net10 != null ? c.net10 : c.pct50 != null ? c.pct50 - 50 : null;
+  const br = b == null ? null : b * d > 0 ? 'with' : 'against';
+  return { rs, br };
+}
+function contextTable(trades) {
+  const tagged = trades.filter((t) => t.ctx);
+  const row = (label, f) => {
+    const g = tagged.filter(f); if (!g.length) return null;
+    const r = g.filter((t) => t.r != null);
+    return { label, n: g.length, winRate: g.filter((t) => t.net > 0).length / g.length, avgR: r.length ? r.reduce((a, t) => a + t.r, 0) / r.length : null, avgPct: g.reduce((a, t) => a + t.net / t.eq0, 0) / g.length, net: g.reduce((a, t) => a + t.net, 0), lev: g.reduce((a, t) => a + t.peakLev, 0) / g.length };
+  };
+  const C = (t) => contextOf(t);
+  return {
+    tagged: tagged.length, untagged: trades.length - tagged.length,
+    rows: [
+      row('RS with you', (t) => C(t).rs === 'with'), row('RS against you', (t) => C(t).rs === 'against'),
+      row('Breadth with you', (t) => C(t).br === 'with'), row('Breadth against you', (t) => C(t).br === 'against'),
+      row('Both with you', (t) => C(t).rs === 'with' && C(t).br === 'with'), row('Both against you', (t) => C(t).rs === 'against' && C(t).br === 'against'),
+    ].filter(Boolean),
+  };
+}
+
 function verdictOf(x) {
-  const pct = (v) => `${(v * 100).toFixed(1)}%`;
+  const pct = (v, dp = 1) => `${(v * 100).toFixed(dp)}%`;
   const inr = (v) => `${v < 0 ? '−' : ''}₹${Math.abs(Math.round(v)).toLocaleString('en-IN')}`;
   if (x.n < 5) return { tone: 'wait', title: 'Too early to tell', text: `Take at least 5 futures trades (better 20+). So far: ${x.n}.` };
   const notes = [];
@@ -361,8 +459,10 @@ function verdictOf(x) {
   if (x.worstYours < -0.05) notes.push(`your worst trade cost ${pct(-x.worstYours)} of the account in one go`);
   if (x.gapLosses) notes.push(`${x.gapLosses} loss${x.gapLosses > 1 ? 'es' : ''} went past 1.2R (gaps through the stop)`);
   if (x.riskAvg != null && x.riskAvg > (x.riskPct / 100) * 1.25) notes.push(`your trades risked ${pct(x.riskAvg)} of the account on average at the stop, vs your ${x.riskPct}% rule`);
+  if (x.levAfford != null && x.avgLev > x.levAfford * 1.1 && x.n >= 10) notes.push(`you average ${x.avgLev.toFixed(1)}× but your win rate and payoff support about ${x.levAfford.toFixed(1)}× (half-Kelly)`);
+  if (x.nearCalls) notes.push(`${x.nearCalls} trade${x.nearCalls > 1 ? 's' : ''} came within 25% of a margin call`);
   if (x.noStop) notes.push(`${x.noStop} trade${x.noStop > 1 ? 's had' : ' had'} no stop`);
-  if (x.edge <= 0) return { tone: 'bad', title: 'Leverage is hurting you', text: `Your trades lose on the underlying (${pct(x.edge)} per ₹ of position, after costs), and leverage multiplies that: ${inr(x.yours)} with your sizing vs ${inr(x.oneX)} with no leverage. Fix the entries and exits first; leverage only magnifies an edge you already have.${notes.length ? ` Also: ${notes.join('; ')}.` : ''}` };
-  if (notes.length) return { tone: 'mixed', title: 'You have an edge, but leverage is leaking', text: `The trades make ${pct(x.edge)} per ₹ of position after costs, and your sizing turned that into ${inr(x.yours)} (vs ${inr(x.oneX)} with no leverage). But ${notes.join('; ')}.` };
-  return { tone: 'good', title: 'Leverage is working for you', text: `The trades make ${pct(x.edge)} per ₹ of position after costs, and leverage turned that into ${inr(x.yours)} vs ${inr(x.oneX)} with none — with a worst single trade of ${pct(-x.worstYours)} and no forced square-offs.` };
+  if (x.edge <= 0) return { tone: 'bad', title: 'Leverage is hurting you', text: `Your trades lose on the underlying (${pct(x.edge, 2)} per ₹ of position, after costs), and leverage multiplies that: ${inr(x.yours)} with your sizing vs ${inr(x.oneX)} with no leverage. Fix the entries and exits first; leverage only magnifies an edge you already have.${notes.length ? ` Also: ${notes.join('; ')}.` : ''}` };
+  if (notes.length) return { tone: 'mixed', title: 'You have an edge, but leverage is leaking', text: `The trades make ${pct(x.edge, 2)} per ₹ of position after costs, and your sizing turned that into ${inr(x.yours)} (vs ${inr(x.oneX)} with no leverage). But ${notes.join('; ')}.` };
+  return { tone: 'good', title: 'Leverage is working for you', text: `The trades make ${pct(x.edge, 2)} per ₹ of position after costs, and leverage turned that into ${inr(x.yours)} vs ${inr(x.oneX)} with none — with a worst single trade of ${pct(-x.worstYours)} and no forced square-offs.` };
 }

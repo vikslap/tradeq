@@ -10,10 +10,11 @@ import { emaValues } from '../exitlab.js';
 import { maColor, maChips, practiceMas, setPracticeMas, MA_PERIODS } from '../mastyle.js';
 import { attachDrawings, drawToolbar } from '../drawing.js';
 import { rsLine, rsReadout, breadthOn, breadthValue, BREADTH_VIEWS, istDate } from '../market.js';
+import { loadBreadth } from './breadth.js';
 import { createChart, LineSeries, HistogramSeries, LineStyle, CrosshairMode, createSeriesMarkers } from '../vendor/lightweight-charts.mjs';
 import {
   FUT_CATALOG, catalogOf, defaultMargin, randomFutStart, newAccount, stepFut, closeOut, equityAt, usedMargin, freeMargin, leverageAt,
-  maxLotsByMargin, lotsForRisk, checkEntry, leverageScore, marginFor, plannedPrice,
+  maxLotsByMargin, lotsForRisk, checkEntry, leverageScore, marginFor, plannedPrice, contextOf,
 } from '../futures.js';
 import { avgEntry } from '../practice.js';
 
@@ -82,6 +83,29 @@ function historyHtml() {
 }
 
 // ---------- scorecard ----------
+/**
+ * Trades from before context tagging (or from a session played without breadth built): load the
+ * session's candles once, tag each trade with the context on its entry day, save. Runs quietly
+ * when the scorecard opens; MCX trades are marked as not applicable.
+ */
+let backfilling = false;
+async function backfillContext() {
+  if (backfilling) return; backfilling = true;
+  try {
+    const todo = sessions().filter((s) => (s.acc?.trades || []).some((t) => !t.ctx) && (F?.s.id !== s.id));
+    if (!todo.length) return;
+    if (!S.breadth) await loadBreadth().catch(() => {});
+    let changed = false;
+    for (const s of todo) {
+      let data = null;
+      if (s.exchange !== 'MCX') { try { data = await loadCandles(s); } catch { continue; } }
+      const acc = { ...s.acc, trades: s.acc.trades.map((t) => (t.ctx ? t : { ...t, ctx: data ? ctxAt(data, t.entryBar, s.exchange) : { na: true } })) };
+      try { const out = await api(`/api/futures/sessions/${s.id}`, { method: 'PUT', body: { acc } }); const k = sessions().findIndex((x) => x.id === s.id); if (k >= 0) sessions()[k] = out; changed = true; } catch { /* try next visit */ }
+    }
+    const sc = document.getElementById('fu-score'); if (changed && sc) sc.innerHTML = scoreHtml();
+  } finally { backfilling = false; }
+}
+
 function scoreHtml() {
   const done = sessions().filter((s) => (s.acc?.trades || []).length);
   if (!done.length) return '';
@@ -113,7 +137,56 @@ function scoreHtml() {
       <div><h4 class="fu-h">Results by leverage</h4><div class="table-wrap"><table class="tbl fu-tbl"><thead><tr><th>Leverage</th><th class="r">Trades</th><th class="r">Win %</th><th class="r">Avg R</th><th class="r" title="Average P&L as % of the account at entry">Avg % of acct</th><th class="r">Net</th></tr></thead><tbody>
         ${x.buckets.map((b) => `<tr><td data-l="Leverage"><b>${b.label}</b></td><td class="r num" data-l="Trades">${b.n}</td><td class="r num" data-l="Win %">${b.winRate == null ? '—' : `${Math.round(b.winRate * 100)}%`}</td><td class="r num ${cls(b.avgR)}" data-l="Avg R">${rfmt(b.avgR)}</td><td class="r num ${cls(b.avgPct)}" data-l="Avg %">${pct(b.avgPct)}</td><td class="r num ${cls(b.net)}" data-l="Net">${inr(b.net, { sign: true })}</td></tr>`).join('')}
       </tbody></table></div><div class="faint" style="font-size:12px;margin-top:6px">Leverage = the largest position value ÷ account value during the trade. Charges paid: ${inr(x.charges)}${x.gross > 0 ? ` (${pct(x.charges / x.gross, 0, false)} of gross profit)` : ''}.${x.n < 20 ? ' <b class="gold">Small sample</b> — treat as a hint.' : ''}</div></div>
-    </div></section>`;
+    </div>
+    ${payoffHtml(x)}
+    <div class="grid-2" style="gap:16px;align-items:start;margin-top:16px">${contextHtml(x)}${affordHtml(x)}</div>
+    ${riskHtml(x)}
+  </section>`;
+}
+
+const pf = (v) => (v == null ? '—' : v === Infinity ? '∞' : v.toFixed(2));
+function payoffHtml(x) {
+  return `<h4 class="fu-h" style="margin-top:18px">How you make money</h4><div class="kpis">
+    ${[['Expectancy', `<span class="${cls(x.expR ?? x.expPct)}">${x.expR != null ? rfmt(x.expR) : pct(x.expPct, 2)}</span>`, `per trade · ${inr(x.expInr, { sign: true })} · ${pct(x.expPct, 2)} of acct`],
+      ['Avg win', `<span class="pos">${rfmt(x.avgWinR)}</span>`, 'in R (risk at the stop)'],
+      ['Avg loss', `<span class="neg">${rfmt(x.avgLossR)}</span>`, x.avgLossR != null && x.avgLossR < -1.1 ? '<span class="neg">losses run past your stops</span>' : 'in R'],
+      ['Payoff', x.payoff == null ? '—' : `${x.payoff.toFixed(2)} : 1`, 'avg win ÷ avg loss'],
+      ['Profit factor', `<span class="${x.profitFactor > 1 ? 'pos' : x.profitFactor != null ? 'neg' : ''}">${pf(x.profitFactor)}</span>`, '₹ won ÷ ₹ lost · above 1.5 is solid']]
+    .map(([k, v, t]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${t}</div></div>`).join('')}</div>
+    <div class="faint" style="font-size:12px;margin-top:6px">${x.payoff == null ? 'Set stops on your trades to measure R.' : x.payoff >= 2 ? 'Few big winners carry you: a lower win rate is fine, but losing streaks will be longer — size for them.' : x.payoff < 1 ? 'Your losses are bigger than your wins, so you need a high win rate; leverage makes a cold patch expensive.' : 'Balanced wins and losses: win rate and payoff both matter.'}${x.rCount < x.n ? ` R uses the ${x.rCount} trade${x.rCount === 1 ? '' : 's'} with a stop.` : ''}</div>`;
+}
+
+function contextHtml(x) {
+  const c = x.context;
+  const body = c.rows.length
+    ? `<div class="table-wrap"><table class="tbl fu-tbl"><thead><tr><th>At entry</th><th class="r">Trades</th><th class="r">Win %</th><th class="r">Avg R</th><th class="r">Avg % of acct</th><th class="r">Avg lev.</th></tr></thead><tbody>
+      ${c.rows.map((r) => `<tr><td data-l="At entry"><b>${r.label}</b></td><td class="r num" data-l="Trades">${r.n}</td><td class="r num" data-l="Win %">${Math.round(r.winRate * 100)}%</td><td class="r num ${cls(r.avgR)}" data-l="Avg R">${rfmt(r.avgR)}</td><td class="r num ${cls(r.avgPct)}" data-l="Avg %">${pct(r.avgPct)}</td><td class="r num" data-l="Avg lev.">${lev(r.lev)}</td></tr>`).join('')}
+    </tbody></table></div>`
+    : '<div class="empty-sm">No NSE trades tagged yet.</div>';
+  return `<div><h4 class="fu-h">Was the market with you?</h4>${body}
+    <div class="faint" style="font-size:12px;margin-top:6px">From the day before each entry: <b>RS</b> = your future's 20-day move vs the Nifty 50; <b>breadth</b> = Nifty 500 rolling 10-day net A/D (or % above 50-DMA). For shorts, "with you" means weak RS / falling breadth. ${c.untagged ? `${c.untagged} trade${c.untagged > 1 ? 's' : ''} not tagged yet (tagging…, or MCX / no breadth built for those dates).` : ''}${!S.breadth?.dates?.length ? ' <a href="#/settings">Build breadth in Settings</a> to get the breadth rows.' : ''}</div></div>`;
+}
+
+function affordHtml(x) {
+  const k = x.kelly;
+  const head = k == null ? 'Need trades with stops and both wins and losses to estimate this.'
+    : k <= 0 ? `<b class="neg">No leverage is safe yet.</b> With a ${Math.round(x.winRate * 100)}% win rate and ${x.payoff?.toFixed(2)} : 1 payoff the edge is not positive in R — sizing up only speeds up losses.`
+      : `Your win rate (${Math.round(x.winRate * 100)}%) and payoff (${x.payoff.toFixed(2)} : 1) support risking up to <b>${pct(x.halfKelly, 1, false)}</b> per trade (half-Kelly)${x.stopPct ? `. With your usual stop ${pct(x.stopPct, 1, false)} away, that's about <b class="${x.avgLev > x.levAfford ? 'neg' : 'pos'}">${x.levAfford.toFixed(1)}×</b> leverage — you average <b>${lev(x.avgLev)}</b>` : ''}.${x.n < 20 ? ' <span class="gold">Kelly swings a lot on small samples — stay well below it.</span>' : ''}`;
+  const tbl = x.streakTable.length ? `<div class="table-wrap" style="margin-top:8px"><table class="tbl fu-tbl"><thead><tr><th>Leverage</th><th class="r" title="Drawdown after ${x.streakLen} losses in a row, each the size of your average loss at that leverage">After ${x.streakLen} losses in a row</th></tr></thead><tbody>
+    ${x.streakTable.map((r) => `<tr><td data-l="Leverage"><b>${lev(r.lev)}</b>${r.yours ? ' <span class="pill">yours</span>' : ''}</td><td class="r num ${r.dd > 0.2 ? 'neg' : r.dd > 0.1 ? 'gold' : ''}" data-l="Drawdown">${pct(-r.dd)}</td></tr>`).join('')}
+  </tbody></table></div><div class="faint" style="font-size:12px;margin-top:6px">Longest losing streak so far: <b>${x.streak}</b>. Over 50 trades at your win rate, expect one of about <b>${x.expStreak}</b>. Each loss is your average loss scaled to that leverage.</div>` : '';
+  return `<div><h4 class="fu-h">How much leverage can you afford?</h4><div style="font-size:13px;line-height:1.55">${head}</div>${tbl}</div>`;
+}
+
+function riskHtml(x) {
+  const cover = x.minCover == null ? '—' : `${x.minCover.toFixed(2)}×`;
+  return `<h4 class="fu-h" style="margin-top:18px">Gaps and margin cushion</h4><div class="kpis">
+    ${[['Gaps through your stop', `${x.gapTrades}`, x.gapTrades ? `cost ${inr(x.slipInr)} beyond the stops` : 'none yet'],
+      ['Gap cost', `<span class="${x.slipPct > 0 ? 'neg' : ''}">${pct(-x.slipPct, 2)}</span>`, x.gapTrades ? `of the account · worst ${pct(-x.worstSlipPct, 2)} in one trade` : 'of the account'],
+      ['Closest to a margin call', `<span class="${x.minCover != null && x.minCover < 1.25 ? 'neg' : x.minCover != null && x.minCover < 1.6 ? 'gold' : ''}">${cover}</span>`, 'account ÷ required margin at the worst price · 1× = call'],
+      ['Near misses', `<span class="${x.nearCalls ? 'neg' : ''}">${x.nearCalls}</span>`, `trades within 25% of a call${x.coverTracked < x.n ? ` · tracked on ${x.coverTracked} of ${x.n}` : ''}`]]
+    .map(([k, v, t]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${t}</div></div>`).join('')}</div>
+    <div class="faint" style="font-size:12px;margin-top:6px">Gaps grow with leverage: a 2% gap past your stop costs 2% of the position — at 4× that's 8% of the account. Gap and cushion tracking started with this update, so older trades show as not tracked.</div>`;
 }
 
 // ---------- game ----------
@@ -393,12 +466,26 @@ function paintMarket() {
   el.innerHTML = parts.join('');
 }
 
+/**
+ * What you could see before an entry at bar i: the day before's RS vs Nifty (20 days) and Nifty 500
+ * breadth (% above 50 / 200-DMA, rolling 10-day net A/D, McClellan). Stored on the trade.
+ */
+function ctxAt(data, i, exchange) {
+  const k = Math.max(0, i - 1); const c = data.candles[k]; if (!c || exchange === 'MCX') return { na: true };
+  const rs = data.bench?.length ? rsReadout(data.candles, data.bench, k, 20) : null;
+  const b = S.breadth; const date = istDate(c[0]);
+  const x = b?.dates?.length ? breadthOn(b, date) : null;
+  const val = (v) => (x ? breadthValue(b, v, date) : null);
+  return { date, rs: rs ? Math.round(rs.edge * 10000) / 10000 : null, rsHigh: !!rs?.atHigh, pct50: val('pct50'), pct200: val('pct200'), net10: val('net10'), mcc: val('mcclellan') };
+}
+
 // ---------- stepping ----------
 function stepOnce() {
   if (F.cursor + 1 >= F.data.candles.length) { finish(); return false; }
   const i = F.cursor + 1;
   const r = stepFut(F.A, F.data.candles[i], i, F.orders || {});
   F.A = r.A; F.orders = r.left || {}; F.cursor = i;
+  if (F.A.pos && !F.A.pos.ctx) F.A.pos = { ...F.A.pos, ctx: ctxAt(F.data, F.A.pos.entryBar ?? i, F.s.exchange) };
   for (const e of r.events) F.log.push({ bar: i, ...e });
   F.log = F.log.slice(-300);
   for (const e of r.events) if (e.kind === 'bad' || e.kind === 'exit') toast(`<div class="t-h">${esc(e.text)}</div>${e.pnl != null ? `<div class="mono ${cls(e.pnl)}">${inr(e.pnl, { sign: true })}</div>` : ''}`, e.kind === 'bad' ? 'err' : '');
@@ -495,6 +582,13 @@ async function resume(id, review = false) {
 }
 
 // ---------- review ----------
+function ctxCell(t) {
+  if (!t.ctx || t.ctx.na) return '<span class="faint">—</span>';
+  const c = contextOf(t); const x = t.ctx;
+  const tag = (ok, label, title) => (ok == null ? '' : `<span class="pill ${ok === 'with' ? 'pos' : 'neg'}" title="${title}">${ok === 'with' ? '✓' : '✗'} ${label}</span> `);
+  return tag(c.rs, 'RS', x.rs != null ? `${pctTxt(x.rs)} vs Nifty over 20 days${x.rsHigh ? ' · RS at 50-bar high' : ''}` : '')
+    + tag(c.br, 'Breadth', `${x.net10 != null ? `10-day net A/D ${Math.round(x.net10)}` : ''}${x.pct50 != null ? ` · ${Math.round(x.pct50)}% > 50-DMA` : ''}`) || '<span class="faint">—</span>';
+}
 let REV = null; // the review on screen, so EMA / chart-style changes can redraw it
 function openReview(s, data, { scroll = true } = {}) {
   const A = s.acc; const cs = data.candles;
@@ -507,9 +601,9 @@ function openReview(s, data, { scroll = true } = {}) {
       ['Underlying', `<span class="${cls(hold)}">${pct(hold)}</span>`, 'buy & hold, no leverage'], ['Trades', (A.trades || []).length, `${A.calls || 0} margin call${A.calls === 1 ? '' : 's'}${A.forced ? `, ${A.forced} forced` : ''}`], ['Charges', inr(A.charges), 'incl. rollovers']]
       .map(([k, v, x]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${x}</div></div>`).join('')}</div>
     <div data-chart-wrap><div class="row wrap" style="margin-bottom:6px;gap:8px">${maChips(practiceMas(), 'data-fu-ema')}${drawToolbar()}<span class="faint" style="font-size:12px">Shift+click to measure</span></div><div id="fu-rchart" style="height:520px;position:relative"></div></div>
-    ${(A.trades || []).length ? `<div class="table-wrap" style="margin-top:12px"><table class="tbl fu-tbl"><thead><tr><th>Side</th><th>Lots</th><th>Entry → exit</th><th>Exit</th><th class="r">Leverage</th><th class="r">Underlying</th><th class="r">Net</th><th class="r">% of acct</th><th class="r">R</th><th class="r" title="Worst open loss while you held, as % of the account at entry">Worst open</th></tr></thead><tbody>
+    ${(A.trades || []).length ? `<div class="table-wrap" style="margin-top:12px"><table class="tbl fu-tbl"><thead><tr><th>Side</th><th>Lots</th><th>Entry → exit</th><th>Exit</th><th class="r">Leverage</th><th class="r">Underlying</th><th class="r">Net</th><th class="r">% of acct</th><th class="r">R</th><th class="r" title="Worst open loss while you held, as % of the account at entry">Worst open</th><th title="RS vs Nifty and Nifty 500 breadth on the day before entry">Market at entry</th><th class="r" title="Lowest account ÷ required margin while held (1× = margin call)">Cushion</th></tr></thead><tbody>
       ${A.trades.map((t) => `<tr><td data-l="Side"><span class="side ${t.side}">${t.side}</span></td><td class="num" data-l="Lots">${nf0.format(t.lots)}${t.units?.length > 1 ? ` <small class="faint">(${t.units.length - 1} add${t.units.length > 2 ? 's' : ''})</small>` : ''}</td><td class="num" data-l="Prices">${nf2.format(t.entryPrice)} → ${nf2.format(t.exitPrice)}</td><td class="faint" data-l="Exit">${esc(t.exitReason)}${t.calls ? ` · ⚠${t.calls}` : ''}${t.rolls ? ` · 🔁${t.rolls}` : ''}</td>
-        <td class="r num ${levTone(t.peakLev)}" data-l="Leverage">${lev(t.peakLev)}</td><td class="r num ${cls(t.move)}" data-l="Underlying">${pct(t.move, 2)}</td><td class="r num ${cls(t.net)}" data-l="Net">${inr(t.net, { sign: true })}</td><td class="r num ${cls(t.net)}" data-l="% of acct">${pct(t.net / t.eq0)}</td><td class="r num ${cls(t.r)}" data-l="R">${rfmt(t.r)}</td><td class="r num ${cls(t.worstPct)}" data-l="Worst open">${pct(t.worstPct)}</td></tr>`).join('')}
+        <td class="r num ${levTone(t.peakLev)}" data-l="Leverage">${lev(t.peakLev)}</td><td class="r num ${cls(t.move)}" data-l="Underlying">${pct(t.move, 2)}</td><td class="r num ${cls(t.net)}" data-l="Net">${inr(t.net, { sign: true })}</td><td class="r num ${cls(t.net)}" data-l="% of acct">${pct(t.net / t.eq0)}</td><td class="r num ${cls(t.r)}" data-l="R">${rfmt(t.r)}</td><td class="r num ${cls(t.worstPct)}" data-l="Worst open">${pct(t.worstPct)}${t.slip > 0 ? `<div class="neg" style="font-size:11px">gap ${inr(-t.slip)}</div>` : ''}</td><td data-l="Market at entry">${ctxCell(t)}</td><td class="r num ${t.minCover != null && t.minCover < 1.25 ? 'neg' : ''}" data-l="Cushion">${t.minCover == null ? '—' : `${t.minCover.toFixed(2)}×`}</td></tr>`).join('')}
     </tbody></table></div><div class="faint" style="font-size:12px;margin-top:6px">Underlying = the price move you caught on the first lot; % of acct = what leverage made of it.</div>` : '<div class="empty-sm" style="margin-top:12px">No trades taken.</div>'}
   </section>`;
   const C = { text: css('--muted'), border: css('--border'), green: css('--green'), red: css('--red'), accent: css('--accent'), gold: css('--gold') };
@@ -624,7 +718,7 @@ export function mountFutures() {
   REV = null;
   const form = document.getElementById('fu-setup');
   if (form) { bindSetup(form); loadNames(); if (form.name.value && !form.units.value) fillInstrument(form, { quiet: true }); }
-  const sc = document.getElementById('fu-score'); if (sc) sc.innerHTML = scoreHtml();
+  const sc = document.getElementById('fu-score'); if (sc) { sc.innerHTML = scoreHtml(); backfillContext(); }
   if (F && F.s.status === 'active' && document.getElementById('fu-chart')) {
     buildChart(); paint();
     if (!S.breadth && isNse()) import('./breadth.js').then((m) => m.loadBreadth()).then(() => { if (F && document.getElementById('fu-chart') && S.breadth) { buildChart(); paint(); } }).catch(() => {});

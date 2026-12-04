@@ -130,6 +130,10 @@ A tab in Practice for trading **past futures charts** (Kite's continuous contrac
 - **Edge per ₹ of position** after costs. If it's negative, leverage only multiplies the losses.
 - **Same trades, three sizes**: your sizing vs no leverage (1×) vs your risk rule, with each one's worst single trade.
 - **Results by leverage** (under 1×, 1–2×, 2–4×, 4–6×, 6×+), average leverage on winners vs losers, margin calls, forced square-offs, gap losses past 1.2R and trades without a stop.
+- **How you make money**: expectancy per trade (R, ₹, % of account), average win and loss in R, payoff ratio and profit factor.
+- **Was the market with you?** Each trade is tagged with what you could see the day before entry: RS vs the Nifty 50 (20 days) and Nifty 500 breadth (rolling 10-day net A/D, % above the 50- and 200-DMA, McClellan). Results are split by RS with / against you, breadth with / against you, and both. For shorts, "with you" flips. Older trades are tagged automatically when the scorecard opens.
+- **How much leverage can you afford?** Half-Kelly from your win rate and payoff, turned into a leverage figure using your usual stop distance, against what you actually use. Plus a losing-streak test: your longest streak (and the one to expect over 50 trades) and the drawdown it would cause at 1×, 2×, 3×, 5× and your leverage.
+- **Gaps and margin cushion**: what gaps through your stop cost beyond the stop (₹ and % of account), and how close each trade came to a margin call (lowest account ÷ required margin), with near misses inside 25%. The session review shows market context, gap cost and cushion per trade.
 
 ## Linked positions (pairs, spreads, hedges)
 
